@@ -1,0 +1,712 @@
+#include "vfs.h"
+#include <arch/i686/vga_text.h>
+#include <arch/i686/e9.h>
+#include <drivers/keyboard.h>
+#include <arch/i686/serial.h>
+#include <fs/fat.h>
+#include <scheduler/scheduler.h>
+#include <debug.h>
+#include <memory.h>
+
+#define MODULE "VFS"
+
+#define VFS_MAX_PROCS   16
+#define VFS_PIPE_BUF    2048
+#define VFS_MAX_PIPES   8
+
+typedef enum
+{
+    VFS_KIND_EMPTY = 0,
+    VFS_KIND_DEVICE = 1,
+    VFS_KIND_FAT = 2,
+    VFS_KIND_PIPE = 3
+} VFS_Kind;
+
+typedef struct
+{
+    uint8_t buf[VFS_PIPE_BUF];
+    uint32_t head;
+    uint32_t tail;
+    uint32_t count;
+    int readRefs;
+    int writeRefs;
+    int in_use;
+} VFS_PipeObj;
+
+typedef struct
+{
+    int kind;            // VFS_Kind
+    int access_mode;     // O_RDONLY / O_WRONLY / O_RDWR
+    int dev_id;          // for VFS_KIND_DEVICE: FD_*
+    FAT_File* fat_file;  // for VFS_KIND_FAT
+    int pipe_index;      // for VFS_KIND_PIPE: index into g_Pipes
+    int pipe_write_end;  // for VFS_KIND_PIPE: 1 = write end, 0 = read end
+} VFS_FileDesc;
+
+// Per-process FD tables, indexed by scheduler slot. Spawn copies the parent's
+// table (shared descriptions, refcounted); exit closes the dying process's
+// table. Device fds 0-4 exist in every initialized table.
+static VFS_FileDesc g_Tables[VFS_MAX_PROCS][VFS_MAX_FDS];
+static int g_TableInit[VFS_MAX_PROCS];
+static VFS_PipeObj g_Pipes[VFS_MAX_PIPES];
+
+static void vfs_init_table_locked(int slot)
+{
+    VFS_FileDesc* t = g_Tables[slot];
+    memset(t, 0, sizeof(g_Tables[slot]));
+    for (int i = 0; i <= VFS_FD_SERIAL; i++)
+    {
+        t[i].kind = VFS_KIND_DEVICE;
+        t[i].dev_id = i;
+        t[i].access_mode = O_RDWR;
+        t[i].pipe_index = -1;
+    }
+    for (int i = VFS_FD_FAT_BASE; i < VFS_MAX_FDS; i++)
+        t[i].pipe_index = -1;
+    g_TableInit[slot] = 1;
+}
+
+static int vfs_current_slot(void)
+{
+    int slot = Scheduler_GetCurrentTaskIndex();
+    if (slot < 0 || slot >= VFS_MAX_PROCS)
+        slot = 0;
+    if (!g_TableInit[slot])
+        vfs_init_table_locked(slot);
+    return slot;
+}
+
+static VFS_FileDesc* vfs_table(int slot)
+{
+    if (slot < 0 || slot >= VFS_MAX_PROCS)
+        return 0;
+    if (!g_TableInit[slot])
+        vfs_init_table_locked(slot);
+    return g_Tables[slot];
+}
+
+static VFS_FileDesc* vfs_entry(int slot, fd_t file)
+{
+    VFS_FileDesc* t = vfs_table(slot);
+    if (t == 0 || file < 0 || file >= VFS_MAX_FDS)
+        return 0;
+    return &t[file];
+}
+
+static void vfs_retain_entry(VFS_FileDesc* e)
+{
+    if (e->kind == VFS_KIND_FAT && e->fat_file != 0)
+        fat_retain(e->fat_file);
+    else if (e->kind == VFS_KIND_PIPE && e->pipe_index >= 0)
+    {
+        if (e->pipe_write_end)
+            g_Pipes[e->pipe_index].writeRefs++;
+        else
+            g_Pipes[e->pipe_index].readRefs++;
+    }
+}
+
+static void vfs_release_entry(VFS_FileDesc* e)
+{
+    if (e->kind == VFS_KIND_FAT && e->fat_file != 0)
+        fat_close(e->fat_file);
+    else if (e->kind == VFS_KIND_PIPE && e->pipe_index >= 0)
+    {
+        VFS_PipeObj* p = &g_Pipes[e->pipe_index];
+        if (e->pipe_write_end)
+        {
+            if (p->writeRefs > 0) p->writeRefs--;
+        }
+        else
+        {
+            if (p->readRefs > 0) p->readRefs--;
+        }
+        if (p->readRefs <= 0 && p->writeRefs <= 0)
+        {
+            memset(p, 0, sizeof(*p));
+        }
+    }
+    memset(e, 0, sizeof(*e));
+    e->pipe_index = -1;
+}
+
+static int vfs_alloc_fd_in(int slot)
+{
+    VFS_FileDesc* t = vfs_table(slot);
+    if (t == 0)
+        return -1;
+    for (int i = VFS_FD_FAT_BASE; i < VFS_MAX_FDS; i++)
+    {
+        if (t[i].kind == VFS_KIND_EMPTY)
+            return i;
+    }
+    return -1;
+}
+
+void VFS_ResetProcessFds(int slot)
+{
+    if (slot < 0 || slot >= VFS_MAX_PROCS)
+        return;
+    if (g_TableInit[slot])
+    {
+        for (int i = 0; i < VFS_MAX_FDS; i++)
+        {
+            if (g_Tables[slot][i].kind != VFS_KIND_EMPTY &&
+                g_Tables[slot][i].kind != VFS_KIND_DEVICE)
+            {
+                vfs_release_entry(&g_Tables[slot][i]);
+            }
+        }
+    }
+    vfs_init_table_locked(slot);
+}
+
+void VFS_CloseAllForSlot(int slot)
+{
+    VFS_ResetProcessFds(slot);
+}
+
+void VFS_InheritFds(int parentSlot, int childSlot)
+{
+    VFS_FileDesc* parent = vfs_table(parentSlot);
+    VFS_FileDesc* child = vfs_table(childSlot);
+    if (parent == 0 || child == 0 || parentSlot == childSlot)
+        return;
+
+    // Drop anything stale in the child's table without releasing (the previous
+    // occupant's exit path already released its entries).
+    memset(child, 0, sizeof(g_Tables[childSlot]));
+    for (int i = 0; i < VFS_MAX_FDS; i++)
+    {
+        child[i] = parent[i];
+        vfs_retain_entry(&child[i]);
+    }
+    g_TableInit[childSlot] = 1;
+}
+
+// Resolve (possibly relative) `path` against the current task CWD, normalizing
+// "." / ".." / duplicate slashes. `path` may be a user pointer when called
+// from a syscall in the caller's address space.
+int VFS_ResolvePath(const char* path, char* out, size_t outSize)
+{
+    if (path == NULL || out == NULL || outSize < 2)
+        return -1;
+
+    char joined[256];
+    size_t joinedLen = 0;
+
+    if (path[0] == '/')
+    {
+        size_t i = 0;
+        while (path[i] != '\0' && i < sizeof(joined) - 1)
+        {
+            joined[i] = path[i];
+            i++;
+        }
+        if (path[i] != '\0')
+            return -1;
+        joinedLen = i;
+    }
+    else
+    {
+        char cwd[128];
+        cwd[0] = '/';
+        cwd[1] = '\0';
+        Scheduler_GetCwd(cwd, sizeof(cwd));
+
+        size_t i = 0;
+        while (cwd[i] != '\0' && joinedLen < sizeof(joined) - 1)
+            joined[joinedLen++] = cwd[i++];
+        if (joinedLen == 0 || joined[joinedLen - 1] != '/')
+        {
+            if (joinedLen >= sizeof(joined) - 1)
+                return -1;
+            joined[joinedLen++] = '/';
+        }
+        size_t j = 0;
+        while (path[j] != '\0' && joinedLen < sizeof(joined) - 1)
+            joined[joinedLen++] = path[j++];
+        if (path[j] != '\0')
+            return -1;
+    }
+    joined[joinedLen] = '\0';
+
+    size_t outLen = 0;
+    out[0] = '\0';
+    size_t i = 0;
+    while (i < joinedLen)
+    {
+        while (i < joinedLen && joined[i] == '/')
+            i++;
+        if (i >= joinedLen)
+            break;
+        size_t start = i;
+        while (i < joinedLen && joined[i] != '/')
+            i++;
+        size_t len = i - start;
+
+        if (len == 1 && joined[start] == '.')
+            continue;
+        if (len == 2 && joined[start] == '.' && joined[start + 1] == '.')
+        {
+            while (outLen > 0 && out[outLen - 1] != '/')
+                outLen--;
+            if (outLen > 0)
+                outLen--;
+            out[outLen] = '\0';
+            continue;
+        }
+
+        if (outLen + 1 + len >= outSize)
+            return -1;
+        out[outLen++] = '/';
+        for (size_t k = 0; k < len; k++)
+            out[outLen++] = joined[start + k];
+        out[outLen] = '\0';
+    }
+
+    if (outLen == 0)
+    {
+        if (outSize < 2)
+            return -1;
+        out[0] = '/';
+        out[1] = '\0';
+    }
+    return 0;
+}
+
+// --- pipe helpers ---
+
+static int vfs_pipe_read(VFS_PipeObj* p, uint8_t* data, size_t size)
+{
+    if (size == 0)
+        return 0;
+    if (p->count == 0)
+        return p->writeRefs > 0 ? -11 : 0; // would-block vs EOF
+    size_t n = size < p->count ? size : p->count;
+    for (size_t i = 0; i < n; i++)
+    {
+        data[i] = p->buf[p->head];
+        p->head = (p->head + 1) % VFS_PIPE_BUF;
+    }
+    p->count -= (uint32_t)n;
+    return (int)n;
+}
+
+static int vfs_pipe_write(VFS_PipeObj* p, const uint8_t* data, size_t size)
+{
+    if (size == 0)
+        return p->readRefs > 0 ? 0 : -1;
+    if (p->readRefs <= 0)
+        return -1;
+    size_t avail = VFS_PIPE_BUF - p->count;
+    if (avail == 0 && size > 0)
+        return -11; // would block (full)
+    size_t n = size < avail ? size : avail;
+    for (size_t i = 0; i < n; i++)
+    {
+        p->buf[p->tail] = data[i];
+        p->tail = (p->tail + 1) % VFS_PIPE_BUF;
+    }
+    p->count += (uint32_t)n;
+    return (int)n;
+}
+
+// --- read/write dispatch ---
+
+int VFS_Write(fd_t file, uint8_t* data, size_t size)
+{
+    int slot = vfs_current_slot();
+    VFS_FileDesc* e = vfs_entry(slot, file);
+    if (e == 0 || e->kind == VFS_KIND_EMPTY)
+        return -1;
+
+    if (e->kind == VFS_KIND_DEVICE)
+    {
+        switch (e->dev_id)
+        {
+        case VFS_FD_STDIN:
+            return 0;
+        case VFS_FD_STDOUT:
+        case VFS_FD_STDERR:
+            for (size_t i = 0; i < size; i++)
+                VGA_putc(data[i]);
+            return (int)size;
+        case VFS_FD_DEBUG:
+            for (size_t i = 0; i < size; i++)
+                e9_putc(data[i]);
+            return (int)size;
+        case VFS_FD_SERIAL:
+            return (int)serial_write(data, size);
+        default:
+            return -1;
+        }
+    }
+
+    if (e->kind == VFS_KIND_PIPE)
+    {
+        if (!e->pipe_write_end)
+            return -1;
+        return vfs_pipe_write(&g_Pipes[e->pipe_index], data, size);
+    }
+
+    // FAT
+    if (e->access_mode == O_RDONLY)
+        return -1;
+    if (e->fat_file->IsDirectory)
+        return -1;
+    return (int)fat_write(e->fat_file, (uint32_t)size, data);
+}
+
+int VFS_Read(fd_t file, uint8_t* data, size_t size)
+{
+    int slot = vfs_current_slot();
+    VFS_FileDesc* e = vfs_entry(slot, file);
+    if (e == 0 || e->kind == VFS_KIND_EMPTY)
+        return -1;
+
+    if (e->kind == VFS_KIND_DEVICE)
+    {
+        switch (e->dev_id)
+        {
+        case VFS_FD_STDIN:
+        {
+            if (size == 0)
+                return 0;
+            int r = (int)keyboard_read(data, size);
+            return r == 0 ? -11 : r; // would-block: libuser read() polls
+        }
+        case VFS_FD_SERIAL:
+        {
+            if (size == 0)
+                return 0;
+            int r = (int)serial_read(data, size);
+            return r == 0 ? -11 : r;
+        }
+        default:
+            return -1;
+        }
+    }
+
+    if (e->kind == VFS_KIND_PIPE)
+    {
+        if (e->pipe_write_end)
+            return -1;
+        return vfs_pipe_read(&g_Pipes[e->pipe_index], data, size);
+    }
+
+    // FAT
+    if (e->access_mode == O_WRONLY)
+        return -1;
+    if (e->fat_file->IsDirectory)
+        return -1;
+    return (int)fat_read(e->fat_file, (uint32_t)size, data);
+}
+
+fd_t VFS_Open(const char* path, int flags)
+{
+    if (path == NULL)
+        return -1;
+
+    char resolved[VFS_PATH_MAX];
+    if (VFS_ResolvePath(path, resolved, sizeof(resolved)) != 0)
+        return -1;
+
+    int slot = vfs_current_slot();
+    int fd = vfs_alloc_fd_in(slot);
+    if (fd < 0)
+    {
+        log_warn(MODULE, "Out of VFS file descriptors");
+        return -1;
+    }
+
+    FAT_File* f = fat_open_ex(resolved, flags);
+    if (f == NULL)
+        return -1;
+
+    VFS_FileDesc* t = vfs_table(slot);
+    t[fd].kind = VFS_KIND_FAT;
+    t[fd].access_mode = flags & (O_RDONLY | O_WRONLY | O_RDWR);
+    if (t[fd].access_mode == 0)
+        t[fd].access_mode = O_RDONLY;
+    t[fd].dev_id = -1;
+    t[fd].fat_file = f;
+    t[fd].pipe_index = -1;
+    t[fd].pipe_write_end = 0;
+
+    log_debug(MODULE, "Opened %s as fd %d (flags 0x%x)", resolved, fd, flags);
+    return fd;
+}
+
+int VFS_Close(fd_t file)
+{
+    int slot = vfs_current_slot();
+    VFS_FileDesc* e = vfs_entry(slot, file);
+    if (e == 0 || e->kind == VFS_KIND_EMPTY)
+        return -1;
+    vfs_release_entry(e);
+    log_debug(MODULE, "Closed fd %d", file);
+    return 0;
+}
+
+int VFS_Dup2(fd_t oldfd, fd_t newfd)
+{
+    int slot = vfs_current_slot();
+    VFS_FileDesc* t = vfs_table(slot);
+    if (t == 0)
+        return -1;
+
+    VFS_FileDesc* src = vfs_entry(slot, oldfd);
+    if (src == 0 || src->kind == VFS_KIND_EMPTY)
+        return -1;
+
+    if (newfd < 0)
+    {
+        newfd = vfs_alloc_fd_in(slot);
+        if (newfd < 0)
+            return -1;
+    }
+    if (newfd < 0 || newfd >= VFS_MAX_FDS)
+        return -1;
+    if (newfd == oldfd)
+        return newfd;
+
+    VFS_FileDesc copy = *src;
+    if (t[newfd].kind != VFS_KIND_EMPTY)
+        vfs_release_entry(&t[newfd]);
+    t[newfd] = copy;
+    vfs_retain_entry(&t[newfd]);
+    return newfd;
+}
+
+int VFS_Pipe(fd_t fds[2])
+{
+    if (fds == NULL)
+        return -1;
+
+    int pipeIdx = -1;
+    for (int i = 0; i < VFS_MAX_PIPES; i++)
+    {
+        if (!g_Pipes[i].in_use)
+        {
+            pipeIdx = i;
+            break;
+        }
+    }
+    if (pipeIdx < 0)
+        return -1;
+
+    int slot = vfs_current_slot();
+    VFS_FileDesc* t = vfs_table(slot);
+    if (t == 0)
+        return -1;
+
+    int rfd = -1;
+    int wfd = -1;
+    for (int i = VFS_FD_FAT_BASE; i < VFS_MAX_FDS; i++)
+    {
+        if (t[i].kind == VFS_KIND_EMPTY)
+        {
+            if (rfd < 0)
+                rfd = i;
+            else
+            {
+                wfd = i;
+                break;
+            }
+        }
+    }
+    if (rfd < 0 || wfd < 0)
+        return -1;
+
+    VFS_PipeObj* p = &g_Pipes[pipeIdx];
+    memset(p, 0, sizeof(*p));
+    p->in_use = 1;
+    p->readRefs = 1;
+    p->writeRefs = 1;
+
+    memset(&t[rfd], 0, sizeof(t[rfd]));
+    t[rfd].kind = VFS_KIND_PIPE;
+    t[rfd].access_mode = O_RDONLY;
+    t[rfd].dev_id = -1;
+    t[rfd].pipe_index = pipeIdx;
+    t[rfd].pipe_write_end = 0;
+
+    memset(&t[wfd], 0, sizeof(t[wfd]));
+    t[wfd].kind = VFS_KIND_PIPE;
+    t[wfd].access_mode = O_WRONLY;
+    t[wfd].dev_id = -1;
+    t[wfd].pipe_index = pipeIdx;
+    t[wfd].pipe_write_end = 1;
+
+    fds[0] = rfd;
+    fds[1] = wfd;
+    return 0;
+}
+
+int VFS_Lseek(fd_t file, int32_t offset, int whence)
+{
+    int slot = vfs_current_slot();
+    VFS_FileDesc* e = vfs_entry(slot, file);
+    if (e == 0 || e->kind != VFS_KIND_FAT)
+        return -1;
+    return fat_seek(e->fat_file, offset, whence);
+}
+
+int VFS_Stat(const char* path, SyscallStat* out)
+{
+    if (path == NULL || out == NULL)
+        return -1;
+    char resolved[VFS_PATH_MAX];
+    if (VFS_ResolvePath(path, resolved, sizeof(resolved)) != 0)
+        return -1;
+    FAT_Stat st;
+    if (fat_stat(resolved, &st) != 0)
+        return -1;
+    memset(out, 0, sizeof(*out));
+    out->size = st.size;
+    out->isDir = (unsigned char)(st.isDir ? 1 : 0);
+    out->mode = st.mode;
+    out->mtime = st.mtime;
+    return 0;
+}
+
+int VFS_Fstat(fd_t file, SyscallStat* out)
+{
+    if (out == NULL)
+        return -1;
+    memset(out, 0, sizeof(*out));
+
+    int slot = vfs_current_slot();
+    VFS_FileDesc* e = vfs_entry(slot, file);
+    if (e == 0 || e->kind == VFS_KIND_EMPTY)
+        return -1;
+
+    if (e->kind == VFS_KIND_FAT)
+    {
+        FAT_File* f = e->fat_file;
+        out->isDir = f->IsDirectory ? 1 : 0;
+        out->size = f->IsDirectory ? 0 : f->Size;
+        out->mode = f->IsDirectory ? 0040755u : 0100644u;
+        out->mtime = 0;
+        return 0;
+    }
+
+    out->isDir = 0;
+    out->size = 0;
+    out->mode = 0020666u; // character device, rw for all (approximation)
+    out->mtime = 0;
+    return 0;
+}
+
+int VFS_GetCwd(char* buf, size_t size)
+{
+    if (buf == NULL || size == 0)
+        return -1;
+    return Scheduler_GetCwd(buf, (uint32_t)size);
+}
+
+int VFS_Chdir(const char* path)
+{
+    if (path == NULL)
+        return -1;
+    char resolved[VFS_PATH_MAX];
+    if (VFS_ResolvePath(path, resolved, sizeof(resolved)) != 0)
+        return -1;
+    FAT_Stat st;
+    if (fat_stat(resolved, &st) != 0 || !st.isDir)
+        return -1;
+    return Scheduler_SetCwd(resolved);
+}
+
+int VFS_Unlink(const char* path)
+{
+    if (path == NULL)
+        return -1;
+    char resolved[VFS_PATH_MAX];
+    if (VFS_ResolvePath(path, resolved, sizeof(resolved)) != 0)
+        return -1;
+    return fat_unlink(resolved);
+}
+
+int VFS_Mkdir(const char* path)
+{
+    if (path == NULL)
+        return -1;
+    char resolved[VFS_PATH_MAX];
+    if (VFS_ResolvePath(path, resolved, sizeof(resolved)) != 0)
+        return -1;
+    return fat_mkdir(resolved);
+}
+
+int VFS_Rmdir(const char* path)
+{
+    if (path == NULL)
+        return -1;
+    char resolved[VFS_PATH_MAX];
+    if (VFS_ResolvePath(path, resolved, sizeof(resolved)) != 0)
+        return -1;
+    return fat_rmdir(resolved);
+}
+
+int VFS_Rename(const char* oldPath, const char* newPath)
+{
+    if (oldPath == NULL || newPath == NULL)
+        return -1;
+    char oldResolved[VFS_PATH_MAX];
+    char newResolved[VFS_PATH_MAX];
+    if (VFS_ResolvePath(oldPath, oldResolved, sizeof(oldResolved)) != 0)
+        return -1;
+    if (VFS_ResolvePath(newPath, newResolved, sizeof(newResolved)) != 0)
+        return -1;
+    return fat_rename(oldResolved, newResolved);
+}
+
+int VFS_Truncate(const char* path, uint32_t newSize)
+{
+    if (path == NULL)
+        return -1;
+    char resolved[VFS_PATH_MAX];
+    if (VFS_ResolvePath(path, resolved, sizeof(resolved)) != 0)
+        return -1;
+    return fat_truncate(resolved, newSize);
+}
+
+int VFS_Readdir(const char* path, uint32_t index, SyscallDirent* out)
+{
+    if (path == NULL || out == NULL)
+        return -1;
+    char resolved[VFS_PATH_MAX];
+    if (VFS_ResolvePath(path, resolved, sizeof(resolved)) != 0)
+        return -1;
+    uint32_t size = 0;
+    int isDir = 0;
+    int r = fat_readdir(resolved, index, out->name, sizeof(out->name), &size, &isDir);
+    if (r == 1)
+    {
+        out->size = size;
+        out->isDir = (unsigned char)(isDir ? 1 : 0);
+        out->pad[0] = out->pad[1] = out->pad[2] = 0;
+    }
+    return r;
+}
+
+int VFS_FdReaddir(fd_t file, SyscallDirent* out)
+{
+    if (out == NULL)
+        return -1;
+    int slot = vfs_current_slot();
+    VFS_FileDesc* e = vfs_entry(slot, file);
+    if (e == 0 || e->kind != VFS_KIND_FAT)
+        return -1;
+    uint32_t size = 0;
+    int isDir = 0;
+    int r = fat_readdir_fd(e->fat_file, out->name, sizeof(out->name), &size, &isDir);
+    if (r == 1)
+    {
+        out->size = size;
+        out->isDir = (unsigned char)(isDir ? 1 : 0);
+        out->pad[0] = out->pad[1] = out->pad[2] = 0;
+    }
+    return r;
+}

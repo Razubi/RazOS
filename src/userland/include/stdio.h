@@ -1,0 +1,37 @@
+#pragma once
+#include <stdint.h>
+#include <stddef.h>
+#include <stdarg.h>
+
+// Tiny libc-free stdio for user programs. printf/fprintf stream formatted
+// output to the stream's fd with no fixed size cap (output is chunked);
+// snprintf/sprintf keep buffer semantics with the given size cap.
+// Supported specifiers: %s %c %d %i %u %x %X %p %% with optional l/ll length modifiers.
+// No width/precision support yet. FILE* streams are unbuffered.
+// Note: fgets() returns NULL on a non-blocking stdin with no input ready.
+
+typedef struct FILE FILE;
+
+extern FILE* stdin;
+extern FILE* stdout;
+extern FILE* stderr;
+
+#define EOF (-1)
+
+void putchar(char c);
+void puts(const char* str);
+int printf(const char* fmt, ...);
+
+FILE* fopen(const char* path, const char* mode);
+int fclose(FILE* stream);
+size_t fread(void* ptr, size_t size, size_t nmemb, FILE* stream);
+size_t fwrite(const void* ptr, size_t size, size_t nmemb, FILE* stream);
+char* fgets(char* s, int size, FILE* stream);
+int fputs(const char* s, FILE* stream);
+int fputc(int c, FILE* stream);
+int fflush(FILE* stream);
+
+int fprintf(FILE* stream, const char* fmt, ...);
+int sprintf(char* str, const char* fmt, ...);
+int snprintf(char* str, size_t size, const char* fmt, ...);
+int vsnprintf(char* str, size_t size, const char* fmt, va_list ap);

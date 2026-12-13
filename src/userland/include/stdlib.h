@@ -1,0 +1,20 @@
+#pragma once
+#include <stddef.h>
+#include <stdint.h>
+
+void* malloc(size_t size);
+void* calloc(size_t nmemb, size_t size);
+void* realloc(void* ptr, size_t size);
+void free(void* ptr);
+void* sbrk(intptr_t increment);
+
+int atoi(const char* s);
+long atol(const char* s);
+long long atoll(const char* s);
+long strtol(const char* s, char** endptr, int base);
+unsigned long strtoul(const char* s, char** endptr, int base);
+int abs(int x);
+long labs(long x);
+int rand(void);
+void srand(unsigned int seed);
+void exit(int status);
