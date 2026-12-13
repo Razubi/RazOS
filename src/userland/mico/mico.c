@@ -12,9 +12,12 @@
 
 #define MAX_LINES   512
 #define MAX_COLS    120
-#define VIEW_ROWS   23
-#define SCREEN_W    80
 #define TAB_STOP    4
+
+// Screen size: defaults for the bare 80x25 kernel console; main() adapts
+// these from TIOCGWINSZ when running inside the GUI terminal session.
+static int g_ViewRows = 23;
+static int g_ScreenW = 80;
 
 // Sentinel key codes delivered by the PS/2 driver for extended keys.
 #define KEY_UP      0x81
@@ -186,7 +189,7 @@ static int gutter_width(void)
 
 static int text_width(void)
 {
-    int w = SCREEN_W - gutter_width();
+    int w = g_ScreenW - gutter_width();
     return w > 0 ? w : 1;
 }
 
@@ -292,8 +295,8 @@ static void ensure_visible(void)
     clamp_cursor();
     if (g_CurLine < g_TopLine)
         g_TopLine = g_CurLine;
-    if (g_CurLine >= g_TopLine + VIEW_ROWS)
-        g_TopLine = g_CurLine - VIEW_ROWS + 1;
+    if (g_CurLine >= g_TopLine + g_ViewRows)
+        g_TopLine = g_CurLine - g_ViewRows + 1;
     if (g_TopLine < 0)
         g_TopLine = 0;
 
@@ -774,49 +777,66 @@ static void draw(void)
     int gutter = gutter_width();
     int tw = text_width();
 
-    printf("\x1b[2J\x1b[H");
-
+    // No full-screen clear: rows are repainted in place (each row is padded
+    // or cleared to EOL below), which avoids the flicker a 2J causes when
+    // Mico runs inside the GUI terminal.
     if (g_ShowHelp)
     {
-        for (int row = 0; row < VIEW_ROWS; row++)
+        for (int row = 0; row < g_ViewRows; row++)
         {
             printf("\x1b[%d;1H", row + 1);
-            if (g_Help[row] != 0)
-                printf("%s", g_Help[row]);
+            if (row == 0)
+            {
+                // Title bar, matching the GUI window title bar (blue/white).
+                printf("\x1b[44;37;1m %s", g_Help[row]);
+                printf("\x1b[K\x1b[0m");
+            }
+            else if (g_Help[row] != 0)
+            {
+                printf(" %s\x1b[K", g_Help[row]);
+            }
         }
     }
     else
     {
-        for (int row = 0; row < VIEW_ROWS; row++)
+        for (int row = 0; row < g_ViewRows; row++)
         {
-            printf("\x1b[%d;1H", row + 1);
+            printf("\x1b[%d;1H\x1b[0m", row + 1);
             int idx = g_TopLine + row;
             if (g_NumbersOn)
             {
+                // Dim right-aligned line number, then a dim separator bar.
+                printf("\x1b[90m");
                 if (idx < g_LineCount)
                 {
-                    // Right-aligned line number in width 4, then a space.
                     char numbuf[16];
                     int nl = 0;
                     numbuf[0] = '\0';
                     append_uint(numbuf, &nl, (uint32_t)(idx + 1), sizeof(numbuf));
                     for (int sp = nl; sp < 4; sp++)
                         putchar(' ');
-                    printf("%s ", numbuf);
+                    printf("%s", numbuf);
                 }
                 else
                 {
-                    printf("     ");
+                    printf("    ");
                 }
+                putchar((char)0xB3); // vertical bar separator (gutter width 5)
+                printf("\x1b[0m");
             }
 
             if (idx >= g_LineCount)
             {
-                putchar('~');
+                printf("\x1b[90m~\x1b[0m\x1b[K");
                 continue;
             }
 
+            int isCurRow = (idx == g_CurLine);
+            if (isCurRow)
+                printf("\x1b[44m"); // current-line highlight: blue background
+
             int len = line_len(idx);
+            int printed = 0;
             for (int x = 0; x < tw; x++)
             {
                 int p = g_ColScroll + x;
@@ -827,6 +847,9 @@ static void draw(void)
                     if (idx == g_CurLine && p == g_CurCol)
                     {
                         printf("\x1b[7m \x1b[0m");
+                        if (isCurRow)
+                            printf("\x1b[44m");
+                        printed++;
                     }
                     break;
                 }
@@ -834,12 +857,19 @@ static void draw(void)
                 if (idx == g_CurLine && p == g_CurCol)
                 {
                     printf("\x1b[7m%c\x1b[0m", c);
+                    if (isCurRow)
+                        printf("\x1b[44m");
                 }
                 else
                 {
                     putchar(c);
                 }
+                printed++;
             }
+            // Pad the row (in the row's background) and clear any remainder.
+            for (int x = printed; x < tw; x++)
+                putchar(' ');
+            printf("\x1b[0m");
         }
     }
 
@@ -863,21 +893,23 @@ static void draw(void)
         append_uint(status, &sl, pct, sizeof(status));
         append_char(status, &sl, '%', sizeof(status));
 
-        printf("\x1b[24;1H\x1b[7m%s", status);
-        for (int i = sl; i < SCREEN_W; i++)
+        // Status bar in the GUI title-bar palette (bold white on blue),
+        // replacing the harsh full-row reverse video.
+        printf("\x1b[%d;1H\x1b[44;37;1m %s", g_ViewRows + 1, status);
+        for (int i = sl + 1; i < g_ScreenW; i++)
             putchar(' ');
         printf("\x1b[0m");
     }
 
     // Message / command line (row 25).
-    printf("\x1b[25;1H\x1b[K");
+    printf("\x1b[%d;1H\x1b[K", g_ViewRows + 2);
     if (g_Mode == MODE_COMMAND)
     {
-        printf(":%s", g_CmdBuf);
+        printf("\x1b[36m:%s\x1b[0m", g_CmdBuf);
     }
     else if (g_Mode == MODE_SEARCH)
     {
-        printf("/%s", g_SearchBuf);
+        printf("\x1b[36m/%s\x1b[0m", g_SearchBuf);
     }
     else
     {
@@ -891,11 +923,11 @@ static void draw(void)
     }
     else if (g_Mode == MODE_COMMAND)
     {
-        printf("\x1b[25;%dH", g_CmdLen + 2);
+        printf("\x1b[%d;%dH", g_ViewRows + 2, g_CmdLen + 2);
     }
     else if (g_Mode == MODE_SEARCH)
     {
-        printf("\x1b[25;%dH", g_SearchLen + 2);
+        printf("\x1b[%d;%dH", g_ViewRows + 2, g_SearchLen + 2);
     }
     else
     {
@@ -903,12 +935,12 @@ static void draw(void)
         int col = gutter + (g_CurCol - g_ColScroll) + 1;
         if (col < 1)
             col = 1;
-        if (col > SCREEN_W)
-            col = SCREEN_W;
+        if (col > g_ScreenW)
+            col = g_ScreenW;
         if (row < 1)
             row = 1;
-        if (row > VIEW_ROWS)
-            row = VIEW_ROWS;
+        if (row > g_ViewRows)
+            row = g_ViewRows;
         printf("\x1b[%d;%dH", row, col);
     }
 }
@@ -1401,10 +1433,10 @@ static int handle_normal_key(uint8_t key)
             g_PendingC = 1;
             break;
         case KEY_PGUP:
-            for (int i = 0; i < VIEW_ROWS; i++) move_up();
+            for (int i = 0; i < g_ViewRows; i++) move_up();
             break;
         case KEY_PGDN:
-            for (int i = 0; i < VIEW_ROWS; i++) move_down();
+            for (int i = 0; i < g_ViewRows; i++) move_down();
             break;
         case '0': case KEY_HOME:
             g_CurCol = 0;
@@ -1561,10 +1593,10 @@ static void handle_insert_key(uint8_t key)
         case KEY_UP: move_up(); return;
         case KEY_DOWN: move_down(); return;
         case KEY_PGUP:
-            for (int i = 0; i < VIEW_ROWS; i++) move_up();
+            for (int i = 0; i < g_ViewRows; i++) move_up();
             return;
         case KEY_PGDN:
-            for (int i = 0; i < VIEW_ROWS; i++) move_down();
+            for (int i = 0; i < g_ViewRows; i++) move_down();
             return;
         case KEY_HOME:
             g_CurCol = 0;
@@ -1720,6 +1752,29 @@ int main(int argc, char** argv, char** envp)
         xstrcpy(g_Filename, "[No Name]", sizeof(g_Filename));
         g_HasName = 0;
         set_message("New file: :w <name> to save, ? for help");
+    }
+
+    // Adapt to the terminal session size when running inside the GUI
+    // (fd 0 is the PTY-like slave end reporting the viewport size via
+    // TIOCGWINSZ). On the bare kernel console the ioctl fails and the
+    // 80x23 defaults stand.
+    {
+        SyscallWinSize ws;
+        if (ioctl(FD_STDIN, TIOCGWINSZ, &ws) == 0 && ws.ws_col >= 40 && ws.ws_row >= 8)
+        {
+            g_ScreenW = ws.ws_col;
+            g_ViewRows = ws.ws_row - 2;
+            if (g_ViewRows < 5)
+                g_ViewRows = 5;
+            // Prime the terminal with enough lines for absolute CUP rows:
+            // the GUI terminal model clamps cursor rows to existing lines.
+            // Exactly ws_row lines total (after the 2J reset to 1 line,
+            // g_ViewRows+1 newlines) so the whole editor fits the viewport.
+            printf("\x1b[2J\x1b[H");
+            for (int i = 0; i < g_ViewRows + 1; i++)
+                putchar('\n');
+            printf("\x1b[H");
+        }
     }
 
     draw();

@@ -3,6 +3,7 @@
 #include <arch/i686/io.h>
 #include <arch/i686/irq.h>
 #include <arch/i686/i8259.h>
+#include <arch/i686/vga_text.h>
 #include <drivers/keyboard.h>
 #include <debug.h>
 
@@ -32,8 +33,51 @@ static int g_ScaleY = 0;
 static int g_PendDx = 0;
 static int g_PendDy = 0;    // screen coords (positive = down)
 static int g_PendWheel = 0;
+static int g_PendPressed = 0;   // edge mask since last poll (bits 0..2)
+static int g_PendReleased = 0;  // edge mask since last poll (bits 0..2)
 static int g_Buttons = 0;
 static int g_Dirty = 0;
+static unsigned int g_LastWheelByte = 0; // raw byte3 of last wheel packet (debug)
+static int g_WheelDrops = 0;             // packets dropped by resync (debug)
+static int g_WheelDropsLogged = 0;
+
+// IntelliMouse wheel byte decoders. Devices/emulators encode the delta
+// inconsistently: full signed byte (-1 = 0xFF), or a signed 4-bit nibble
+// (up = 0x01, down = 0x0F), or a signed 3-bit field. Accept any encoding
+// whose value is a plausible per-packet tick (-3..3); anything else means
+// a desynced stream. Returns 1 and stores the delta on success.
+static int mouse_wheel_decode(uint8_t wb, int* out_delta)
+{
+    // Signed 4-bit nibble with sign-extended upper nibble (covers 0x0F=-1).
+    if ((wb & 0xF0) == 0 || (wb & 0xF0) == 0xF0)
+    {
+        int v = wb & 0x0F;
+        if (v & 0x08)
+            v -= 16;
+        if (v >= -3 && v <= 3)
+        {
+            *out_delta = v;
+            return 1;
+        }
+        return 0;
+    }
+    // Full signed byte small tick (covers 0xFF=-1, 0xFE=-2, 0x01=+1, ...).
+    {
+        int v = (int)(int8_t)wb;
+        if (v >= -3 && v <= 3)
+        {
+            *out_delta = v;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int mouse_wheel_byte_is_like(uint8_t wb)
+{
+    int delta;
+    return mouse_wheel_decode(wb, &delta);
+}
 
 static int ps2_wait_input_empty(void)
 {
@@ -94,52 +138,53 @@ static void mouse_process_packet(void)
     int wheel = 0;
     if (g_WheelEnabled)
     {
-        uint8_t wb = g_Packet[3];
-        // IntelliMouse wheel byte: low 3 bits are signed delta, upper bits
-        // are sign extension / zero. Anything else likely means a desynced
-        // 3-byte packet; ignore wheel for this packet but keep wheel mode.
-        if ((wb & 0xF8) == 0 || (wb & 0xF8) == 0xF8)
-        {
-            if (wb == 0xFF)
-                wheel = -1;
-            else
-            {
-                int v = wb & 0x07;
-                if (v & 0x04)
-                    v -= 8;
-                wheel = v;
-            }
-        }
-        else
-        {
-            wheel = 0;
-        }
+        // A non-wheel-like 4th byte is rejected earlier in the IRQ handler
+        // (drop/resync, packet never reaches here); keep this guard so a
+        // stray byte can at most zero the wheel delta, never corrupt dx/dy.
+        // Sign normalization: QEMU's PS/2 wheel nibble encodes a host
+        // wheel-up gesture as -1 (observed byte 0x0F), i.e. the device
+        // nibble is inverted vs. the "positive = toward older lines"
+        // convention used by the GUI and the keyboard sentinels below.
+        int raw = 0;
+        if (mouse_wheel_decode(g_Packet[3], &raw))
+            wheel = -raw;
+        if (wheel != 0)
+            g_LastWheelByte = g_Packet[3];
     }
 
     g_PendDx += dx;
     g_PendDy += dyScreen;
     g_PendWheel += wheel;
-    if (buttons != g_Buttons)
-        g_Buttons = buttons;
+    // Accumulate button edges since last poll (bits 0..2 only).
+    g_PendPressed |= (buttons & ~g_Buttons) & 0x07;
+    g_PendReleased |= (~buttons & g_Buttons) & 0x07;
+    g_Buttons = buttons;
     g_Dirty = 1;
 
-    // Absolute position in text cells with a simple sensitivity scale.
+    // Absolute position in text cells. Relative counts from QEMU/SDL are
+    // host pixels; a native 720x400 text cell is 9x16 px, so divide by
+    // cell size to make the pointer track the host cursor 1:1 at native
+    // window size (a divisor of 3 made it race ahead of the hand).
     g_ScaleX += dx;
-    while (g_ScaleX >= 3) { g_X++; g_ScaleX -= 3; }
-    while (g_ScaleX <= -3) { g_X--; g_ScaleX += 3; }
+    while (g_ScaleX >= 9) { g_X++; g_ScaleX -= 9; }
+    while (g_ScaleX <= -9) { g_X--; g_ScaleX += 9; }
     if (g_X < 0) g_X = 0;
     if (g_X > 79) g_X = 79;
 
     g_ScaleY += dyScreen;
-    while (g_ScaleY >= 3) { g_Y++; g_ScaleY -= 3; }
-    while (g_ScaleY <= -3) { g_Y--; g_ScaleY += 3; }
+    while (g_ScaleY >= 16) { g_Y++; g_ScaleY -= 16; }
+    while (g_ScaleY <= -16) { g_Y--; g_ScaleY += 16; }
     if (g_Y < 0) g_Y = 0;
     if (g_Y > 24) g_Y = 24;
 
     if (wheel != 0)
     {
-        // One sentinel per packet keeps text-mode history navigation sane.
-        keyboard_enqueue_byte(wheel > 0 ? KEYCODE_WHEEL_UP : KEYCODE_WHEEL_DOWN);
+        // One physical tick reaches exactly one consumer. When the frame
+        // owner (GUI) is active the wheel is delivered only via
+        // g_PendWheel/SYS_MOUSE; the keyboard-ring sentinel is for the
+        // text-mode (shell stdin) consumer only.
+        if (VGA_FrameOwnerActive() == 0)
+            keyboard_enqueue_byte(wheel > 0 ? KEYCODE_WHEEL_UP : KEYCODE_WHEEL_DOWN);
         g_Dirty = 1;
     }
 }
@@ -160,6 +205,24 @@ void mouse_irq_handler(Registers* regs)
         if (g_PacketPos == 0 && !(byte & 0x08))
             continue; // resync: first packet byte always has bit3 set
 
+        if (g_WheelEnabled && g_PacketPos == 3 && !mouse_wheel_byte_is_like(byte))
+        {
+            // Desync: the expected wheel byte is not wheel-like, so the
+            // buffered 3 bytes are not a trustworthy packet. Drop them
+            // (never consume them as motion) and resync: this byte is
+            // kept as a potential new byte0 only if bit3 (packet-start)
+            // is set. g_WheelEnabled is deliberately left unchanged.
+            g_WheelDrops++;
+            g_LastWheelByte = byte; // remember the offending byte for the log
+            g_PacketPos = 0;
+            if (byte & 0x08)
+            {
+                g_Packet[0] = byte;
+                g_PacketPos = 1;
+            }
+            continue;
+        }
+
         g_Packet[g_PacketPos++] = byte;
         int needed = g_WheelEnabled ? 4 : 3;
         if (g_PacketPos >= needed)
@@ -176,7 +239,8 @@ int mouse_poll(SyscallMouseEvent* out)
         return 0;
 
     i686_DisableInterrupts();
-    if (!g_Dirty && g_PendDx == 0 && g_PendDy == 0 && g_PendWheel == 0)
+    if (!g_Dirty && g_PendDx == 0 && g_PendDy == 0 && g_PendWheel == 0 &&
+        g_PendPressed == 0 && g_PendReleased == 0)
     {
         i686_EnableInterrupts();
         return 0;
@@ -188,13 +252,32 @@ int mouse_poll(SyscallMouseEvent* out)
     out->dy = g_PendDy;
     out->wheel = g_PendWheel;
     out->buttons = g_Buttons;
+    out->pressed = g_PendPressed;
+    out->released = g_PendReleased;
 
-    g_PendDx = 0;
-    g_PendDy = 0;
-    g_PendWheel = 0;
-    g_Dirty = 0;
-    i686_EnableInterrupts();
-    return 1;
+    {
+        // Snapshot debug state and clear pending state atomically (still
+        // with interrupts disabled), then log with interrupts enabled so
+        // wheel ticks arriving during the (slow) log are not cleared away.
+        int wheelDelta = g_PendWheel;
+        unsigned int lastByte = g_LastWheelByte;
+        int drops = g_WheelDrops;
+        g_PendDx = 0;
+        g_PendDy = 0;
+        g_PendWheel = 0;
+        g_PendPressed = 0;
+        g_PendReleased = 0;
+        g_Dirty = 0;
+        i686_EnableInterrupts();
+        if (wheelDelta != 0)
+            log_info(MODULE, "wheel raw=%x delta=%d x=%d y=%d", lastByte, wheelDelta, out->x, out->y);
+        if (drops != g_WheelDropsLogged)
+        {
+            log_info(MODULE, "wheel resync drops=%d lastbad=%x", drops, lastByte);
+            g_WheelDropsLogged = drops;
+        }
+        return 1;
+    }
 }
 
 void mouse_initialize(void)
@@ -245,6 +328,9 @@ void mouse_initialize(void)
     (void)mouse_send(0xF4);
 
     g_PacketPos = 0;
+    g_PendPressed = 0;
+    g_PendReleased = 0;
+    g_Buttons = 0;
     g_Dirty = 0;
 
     i686_IRQ_RegisterHandler(IRQ_MOUSE, mouse_irq_handler);

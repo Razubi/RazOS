@@ -1236,8 +1236,8 @@ int main(int argc, char** argv, char** envp) {
     env_init(envp);
     char input[MAX_INPUT_LEN];
 
-    puts("=== RazOS shell ===");
-    puts("Type 'help' for available commands.");
+    puts("\x1b[1;36m=== RazOS shell ===\x1b[0m");
+    puts("\x1b[90mType 'help' for available commands.\x1b[0m");
 
     if (argc >= 2 && argv && argv[1]) {
         FILE* f = fopen(argv[1], "r");
@@ -1263,9 +1263,9 @@ int main(int argc, char** argv, char** envp) {
         char prompt[160];
         char cwdbuf[128];
         if (getcwd(cwdbuf, sizeof(cwdbuf)) >= 0 && cwdbuf[0] != '\0')
-            snprintf(prompt, sizeof(prompt), "%s$ ", cwdbuf);
+            snprintf(prompt, sizeof(prompt), "\x1b[1;36m%s\x1b[0m\x1b[1;32m$ \x1b[0m", cwdbuf);
         else
-            strncpy(prompt, "$ ", sizeof(prompt));
+            strncpy(prompt, "\x1b[1;36m~\x1b[0m\x1b[1;32m$ \x1b[0m", sizeof(prompt));
         prompt[sizeof(prompt)-1] = '\0';
 
         if (!read_line_editor(prompt, input, sizeof(input)))

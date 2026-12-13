@@ -15,14 +15,67 @@ int g_ScreenX = 0, g_ScreenY = 0;
 static uint8_t g_CurColor = 0x07;
 static int g_EscState = 0; // 0=normal, 1=got ESC, 2=in CSI
 
+// Shadow of what VGA_present_frame last wrote to 0xB8000, for diffing.
+// Legacy console paths (VGA_putc/clrscr/scrollback/ANSI erase) all funnel
+// through VGA_putchr/VGA_putcolor below, so those invalidate the shadow;
+// the next present then does a full redraw. Correctness over cleverness:
+// a full write after legacy output is rare (boot/shell only) and cheap.
+static unsigned short g_ShadowCells[2000];
+static int g_ShadowValid = 0;
+static int g_FrameOwnerActive = 0;
+
 void VGA_putchr(int x, int y, char c)
 {
+    g_ShadowValid = 0;
     g_ScreenBuffer[2 * (y * SCREEN_WIDTH + x)] = c;
 }
 
 void VGA_putcolor(int x, int y, uint8_t color)
 {
+    g_ShadowValid = 0;
     g_ScreenBuffer[2 * (y * SCREEN_WIDTH + x) + 1] = color;
+}
+
+void VGA_setcursor(int x, int y); // defined below
+
+int VGA_present_frame(const unsigned short* cells, int cursor_x, int cursor_y, int cursor_visible)
+{
+    if (cells == NULL) return -1;
+
+    for (int i = 0; i < 2000; i++)
+    {
+        if (!g_ShadowValid || g_ShadowCells[i] != cells[i])
+        {
+            g_ScreenBuffer[2 * i] = (uint8_t)(cells[i] & 0xFF);       // char
+            g_ScreenBuffer[2 * i + 1] = (uint8_t)((cells[i] >> 8) & 0xFF); // VGA attr
+            g_ShadowCells[i] = cells[i];
+        }
+    }
+    g_ShadowValid = 1;
+    g_FrameOwnerActive = 1;
+
+    if (cursor_visible && cursor_x >= 0 && cursor_x < (int)SCREEN_WIDTH &&
+        cursor_y >= 0 && cursor_y < (int)SCREEN_HEIGHT)
+    {
+        g_ScreenX = cursor_x;
+        g_ScreenY = cursor_y;
+        VGA_setcursor(cursor_x, cursor_y);
+    }
+    else
+    {
+        VGA_setcursor((int)SCREEN_WIDTH - 1, (int)SCREEN_HEIGHT - 1); // park at 24,79
+    }
+    return 0;
+}
+
+void VGA_SetFrameOwnerActive(int active)
+{
+    g_FrameOwnerActive = active ? 1 : 0;
+}
+
+int VGA_FrameOwnerActive(void)
+{
+    return g_FrameOwnerActive;
 }
 
 char VGA_getchr(int x, int y)

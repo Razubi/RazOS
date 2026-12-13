@@ -39,8 +39,8 @@ void task_boot(void* arg)
     log_warn("Main", "This is a warning msg!");
     log_err("Main", "This is an error msg!");
     log_crit("Main", "This is a critical msg!");
-    printf("RazOS v0.1\n");
-    printf("This operating system is under construction.\n");
+    printf("\x1b[1;36mRazOS v0.1\x1b[0m\n");
+    printf("\x1b[90mThis operating system is under construction.\x1b[0m\n");
 
     // boot task finished -> mark it exited and hand off to the scheduler loop
     Scheduler_Exit();

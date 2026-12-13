@@ -125,5 +125,15 @@ int write_raw(int fd, const void* buf, size_t count);
 // changed since the last poll, else 0 (-1 on error).
 int mouse_read(SyscallMouseEvent* out);
 
+// Present a full 80x25 text-mode frame (SYS_PRESENT_FRAME, SyscallFrame in
+// syscall.h; cell = char | attr<<8). Returns 0 on success, -1 if the syscall
+// is unavailable (callers may fall back to ANSI output on stdout).
+int present_frame(const SyscallFrame* frame);
+
+// Mark a pipe pair as a terminal session (SYS_TERMINAL_SESSION): master_write_fd
+// is fed to the child's stdin, master_read_fd receives the child's stdout.
+// cols/rows are the terminal size (0 = kernel default 61x16). 0 ok, -1 error.
+int terminal_session(int master_write_fd, int master_read_fd, unsigned short cols, unsigned short rows);
+
 // Minimal ioctl (TCGETS/TCSETS on fd 0; see termios.h).
 int ioctl(int fd, unsigned long request, void* arg);

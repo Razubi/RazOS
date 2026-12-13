@@ -12,6 +12,7 @@
 #include <drivers/keyboard.h>
 #include <drivers/mouse.h>
 #include <drivers/mouse.h>
+#include <arch/i686/vga_text.h>
 
 uint32_t keyboard_termios_flags(void);
 void keyboard_set_termios_flags(uint32_t flags);
@@ -332,6 +333,11 @@ void __attribute__((cdecl)) i686_Syscall_Handler(Registers* regs)
                 // frame for the next task. Return to the ISR epilogue so its
                 // iret enters that task; dispatching again or halting here
                 // would freeze the whole machine.
+                // Releasing frame ownership on any user exit is safe: the
+                // presenter (GUI) re-acquires it with its next present, and
+                // until then wheel sentinels merely reach the keyboard ring
+                // (which the GUI swallows while it is alive).
+                VGA_SetFrameOwnerActive(0);
                 Scheduler_ExitWithStatus((int)arg1);
                 break;
             }
@@ -815,6 +821,54 @@ void __attribute__((cdecl)) i686_Syscall_Handler(Registers* regs)
 
         case SYS_IOCTL:
         {
+            // Terminal-session fds (PTY-like slave/master ends) first:
+            // TIOCGWINSZ/TIOCSWINSZ + TCGETS/TCSETS against stored session state.
+            if (VFS_TerminalIsTerminal((fd_t)arg1))
+            {
+                void* uarg = (void*)(uintptr_t)arg3;
+                if (uarg == NULL) { regs->eax = (uint32_t)-1; break; }
+                if ((int)arg2 == TIOCGWINSZ)
+                {
+                    VFS_WinSize kws;
+                    if (!user_range_ok(uarg, sizeof(kws)) || VFS_Ioctl((fd_t)arg1, (unsigned long)TIOCGWINSZ, &kws) != 0 ||
+                        copy_to_user(uarg, &kws, sizeof(kws)) != 0)
+                        regs->eax = (uint32_t)-1;
+                    else
+                        regs->eax = 0;
+                }
+                else if ((int)arg2 == TIOCSWINSZ)
+                {
+                    VFS_WinSize kws;
+                    if (!user_range_ok(uarg, sizeof(kws)) || copy_from_user(&kws, uarg, sizeof(kws)) != 0 ||
+                        VFS_Ioctl((fd_t)arg1, (unsigned long)TIOCSWINSZ, &kws) != 0)
+                        regs->eax = (uint32_t)-1;
+                    else
+                        regs->eax = 0;
+                }
+                else if ((int)arg2 == TCGETS)
+                {
+                    uint32_t kflags = 0;
+                    if (!user_range_ok(uarg, sizeof(kflags)) || VFS_Ioctl((fd_t)arg1, (unsigned long)TCGETS, &kflags) != 0 ||
+                        copy_to_user(uarg, &kflags, sizeof(kflags)) != 0)
+                        regs->eax = (uint32_t)-1;
+                    else
+                        regs->eax = 0;
+                }
+                else if ((int)arg2 == TCSETS)
+                {
+                    uint32_t kflags = 0;
+                    if (!user_range_ok(uarg, sizeof(kflags)) || copy_from_user(&kflags, uarg, sizeof(kflags)) != 0 ||
+                        VFS_Ioctl((fd_t)arg1, (unsigned long)TCSETS, &kflags) != 0)
+                        regs->eax = (uint32_t)-1;
+                    else
+                        regs->eax = 0;
+                }
+                else
+                {
+                    regs->eax = (uint32_t)-1;
+                }
+                break;
+            }
             // Minimal termios: TCGETS/TCSETS on fd 0 (console input).
             uint32_t* flagsPtr = (uint32_t*)(uintptr_t)arg3;
             if ((fd_t)arg1 != 0 || flagsPtr == NULL || !user_range_ok(flagsPtr, sizeof(uint32_t)))
@@ -853,6 +907,30 @@ void __attribute__((cdecl)) i686_Syscall_Handler(Registers* regs)
                 regs->eax = (uint32_t)-1;
             else
                 regs->eax = (uint32_t)mouse_poll(out);
+            break;
+        }
+
+        case SYS_PRESENT_FRAME:
+        {
+            // Static kernel buffer: SyscallFrame is ~4KB, too large to risk
+            // on the kernel stack. Safe because presentation is only done
+            // from syscall context with preemption deferred (single CPU).
+            static SyscallFrame kframe;
+            if (!user_range_ok((const void*)(uintptr_t)arg1, sizeof(kframe))) { regs->eax = (uint32_t)-1; break; }
+            if (copy_from_user(&kframe, (const void*)(uintptr_t)arg1, sizeof(kframe)) != 0) { regs->eax = (uint32_t)-1; break; }
+            // Returns 0 on success, -1 on error.
+            regs->eax = (uint32_t)VGA_present_frame(kframe.cells, kframe.cursor_x, kframe.cursor_y, kframe.cursor_visible);
+            break;
+        }
+
+        case SYS_TERMINAL_SESSION:
+        {
+            SyscallTerminalSession k;
+            if (!user_range_ok((void*)(uintptr_t)arg1, sizeof(k)) ||
+                copy_from_user(&k, (void*)(uintptr_t)arg1, sizeof(k)) != 0)
+                regs->eax = (uint32_t)-1;
+            else
+                regs->eax = (uint32_t)VFS_MarkTerminalSession(k.master_write_fd, k.master_read_fd, k.cols, k.rows);
             break;
         }
 

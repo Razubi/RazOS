@@ -31,6 +31,14 @@ typedef struct
     int readRefs;
     int writeRefs;
     int in_use;
+    // Terminal-session tag (0 = ordinary pipe, see VFS_MarkTerminalSession).
+    // Both pipes of a session share session_id/cols/rows/termios_flags but
+    // keep independent ring buffers and refcounts.
+    int is_terminal;
+    uint32_t session_id;
+    uint16_t cols;
+    uint16_t rows;
+    uint32_t termios_flags; // stored only; path is always raw (no canon/echo)
 } VFS_PipeObj;
 
 typedef struct
@@ -41,6 +49,7 @@ typedef struct
     FAT_File* fat_file;  // for VFS_KIND_FAT
     int pipe_index;      // for VFS_KIND_PIPE: index into g_Pipes
     int pipe_write_end;  // for VFS_KIND_PIPE: 1 = write end, 0 = read end
+    int terminal_side;   // VFS_TERM_SIDE_*; copied by dup2/InheritFds with entry
 } VFS_FileDesc;
 
 // Per-process FD tables, indexed by scheduler slot. Spawn copies the parent's
@@ -347,6 +356,8 @@ int VFS_Write(fd_t file, uint8_t* data, size_t size)
     {
         if (!e->pipe_write_end)
             return -1;
+        // Terminal-session pipes take the same path: a raw byte stream with
+        // no canonical processing/echo (the child does its own line editing).
         return vfs_pipe_write(&g_Pipes[e->pipe_index], data, size);
     }
 
@@ -392,6 +403,7 @@ int VFS_Read(fd_t file, uint8_t* data, size_t size)
     {
         if (e->pipe_write_end)
             return -1;
+        // See VFS_Write: terminal or not, reads are raw and unprocessed.
         return vfs_pipe_read(&g_Pipes[e->pipe_index], data, size);
     }
 
@@ -542,6 +554,167 @@ int VFS_Pipe(fd_t fds[2])
     fds[0] = rfd;
     fds[1] = wfd;
     return 0;
+}
+
+// --- terminal session helpers ---
+
+static uint32_t g_NextTerminalSession = 1;
+
+static VFS_PipeObj* vfs_terminal_pipe_for(fd_t fd)
+{
+    VFS_FileDesc* e = vfs_entry(vfs_current_slot(), fd);
+    if (e == 0 || e->kind != VFS_KIND_PIPE || e->pipe_index < 0)
+        return 0;
+    VFS_PipeObj* p = &g_Pipes[e->pipe_index];
+    return (p->in_use && p->is_terminal) ? p : 0;
+}
+
+int VFS_MarkTerminalSession(fd_t master_write_fd, fd_t master_read_fd,
+                            uint16_t cols, uint16_t rows)
+{
+    int slot = vfs_current_slot();
+    VFS_FileDesc* t = vfs_table(slot);
+    VFS_FileDesc* mw = vfs_entry(slot, master_write_fd);
+    VFS_FileDesc* mr = vfs_entry(slot, master_read_fd);
+    if (t == 0 || mw == 0 || mr == 0)
+        return -1;
+    // Master write fd: write end of the parent->child pipe.
+    // Master read fd:  read end of the child->parent pipe.
+    if (mw->kind != VFS_KIND_PIPE || !mw->pipe_write_end ||
+        mr->kind != VFS_KIND_PIPE || mr->pipe_write_end ||
+        mw->pipe_index < 0 || mr->pipe_index < 0 ||
+        mw->pipe_index == mr->pipe_index)
+        return -1;
+
+    VFS_PipeObj* inPipe = &g_Pipes[mw->pipe_index];   // GUI -> shell
+    VFS_PipeObj* outPipe = &g_Pipes[mr->pipe_index];  // shell -> GUI
+    if (!inPipe->in_use || !outPipe->in_use ||
+        inPipe->is_terminal || outPipe->is_terminal)
+        return -1;
+
+    if (cols == 0)
+        cols = VFS_TERMINAL_DEFAULT_COLS;
+    if (rows == 0)
+        rows = VFS_TERMINAL_DEFAULT_ROWS;
+
+    uint32_t sessionId = g_NextTerminalSession++;
+    if (g_NextTerminalSession == 0)
+        g_NextTerminalSession = 1; // session 0 means "not a terminal pipe"
+
+    VFS_PipeObj* both[2] = { inPipe, outPipe };
+    for (int i = 0; i < 2; i++)
+    {
+        both[i]->is_terminal = 1;
+        both[i]->session_id = sessionId;
+        both[i]->cols = cols;
+        both[i]->rows = rows;
+        both[i]->termios_flags = 0; // raw: ICANON/TECHO/TISIG clear
+    }
+
+    mw->terminal_side = VFS_TERM_SIDE_MASTER;
+    mr->terminal_side = VFS_TERM_SIDE_MASTER;
+    // Tag the peer (slave) ends present in this table so dup2/spawn carry
+    // the slave side into the child. Peers already dup2'ed onto 0/1 are
+    // found by pipe_index here too.
+    for (int i = 0; i < VFS_MAX_FDS; i++)
+    {
+        if (t[i].kind == VFS_KIND_PIPE &&
+            t[i].pipe_index == mw->pipe_index && !t[i].pipe_write_end)
+            t[i].terminal_side = VFS_TERM_SIDE_SLAVE;
+        else if (t[i].kind == VFS_KIND_PIPE &&
+                 t[i].pipe_index == mr->pipe_index && t[i].pipe_write_end)
+            t[i].terminal_side = VFS_TERM_SIDE_SLAVE;
+    }
+    return 0;
+}
+
+int VFS_TerminalIsTerminal(fd_t fd)
+{
+    return vfs_terminal_pipe_for(fd) != 0;
+}
+
+int VFS_TerminalSide(fd_t fd)
+{
+    VFS_FileDesc* e = vfs_entry(vfs_current_slot(), fd);
+    if (e == 0 || vfs_terminal_pipe_for(fd) == 0)
+        return VFS_TERM_SIDE_NONE;
+    if (e->terminal_side == VFS_TERM_SIDE_MASTER ||
+        e->terminal_side == VFS_TERM_SIDE_SLAVE)
+        return e->terminal_side;
+    // Inherited/dup2'ed before marking, or a peer closed at mark time:
+    // fall back to "not the fd the parent marked" is unknowable, so
+    // report NONE rather than guessing a side.
+    return VFS_TERM_SIDE_NONE;
+}
+
+int VFS_TerminalGetWinsize(fd_t fd, VFS_WinSize* out)
+{
+    VFS_PipeObj* p = vfs_terminal_pipe_for(fd);
+    if (p == 0 || out == NULL)
+        return -1;
+    memset(out, 0, sizeof(*out));
+    out->ws_col = p->cols;
+    out->ws_row = p->rows;
+    return 0;
+}
+
+int VFS_TerminalSetWinsize(fd_t fd, uint16_t cols, uint16_t rows)
+{
+    VFS_PipeObj* p = vfs_terminal_pipe_for(fd);
+    if (p == 0)
+        return -1;
+    if (cols == 0)
+        cols = VFS_TERMINAL_DEFAULT_COLS;
+    if (rows == 0)
+        rows = VFS_TERMINAL_DEFAULT_ROWS;
+    // Both pipes of the session share the size (update via any fd).
+    for (int i = 0; i < VFS_MAX_PIPES; i++)
+    {
+        if (g_Pipes[i].in_use && g_Pipes[i].is_terminal &&
+            g_Pipes[i].session_id == p->session_id && p->session_id != 0)
+        {
+            g_Pipes[i].cols = cols;
+            g_Pipes[i].rows = rows;
+        }
+    }
+    p->cols = cols;
+    p->rows = rows;
+    return 0;
+}
+
+int VFS_Ioctl(fd_t fd, unsigned long request, void* arg)
+{
+    VFS_PipeObj* p = vfs_terminal_pipe_for(fd);
+    if (p == 0 || arg == NULL)
+        return -1;
+
+    if (request == VFS_TIOCGWINSZ)
+        return VFS_TerminalGetWinsize(fd, (VFS_WinSize*)arg);
+    if (request == VFS_TIOCSWINSZ)
+    {
+        VFS_WinSize* ws = (VFS_WinSize*)arg;
+        return VFS_TerminalSetWinsize(fd, ws->ws_col, ws->ws_row);
+    }
+    if (request == TCGETS)
+    {
+        *(uint32_t*)arg = p->termios_flags;
+        return 0;
+    }
+    if (request == TCSETS)
+    {
+        // Keep both pipes of the session in agreement; kernel path stays
+        // raw regardless of the stored bits (see vfs.h).
+        uint32_t flags = *(uint32_t*)arg & (ICANON | TECHO | TISIG);
+        for (int i = 0; i < VFS_MAX_PIPES; i++)
+        {
+            if (g_Pipes[i].in_use && g_Pipes[i].is_terminal &&
+                g_Pipes[i].session_id == p->session_id && p->session_id != 0)
+                g_Pipes[i].termios_flags = flags;
+        }
+        p->termios_flags = flags;
+        return 0;
+    }
+    return -1;
 }
 
 int VFS_Lseek(fd_t file, int32_t offset, int whence)

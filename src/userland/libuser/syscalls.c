@@ -106,6 +106,23 @@ int mouse_read(SyscallMouseEvent* out)
     return syscall1(SYS_MOUSE, (int)(uintptr_t)out);
 }
 
+int present_frame(const SyscallFrame* frame)
+{
+    if (!frame)
+        return -1;
+    return syscall1(SYS_PRESENT_FRAME, (int)(uintptr_t)frame);
+}
+
+int terminal_session(int master_write_fd, int master_read_fd, unsigned short cols, unsigned short rows)
+{
+    SyscallTerminalSession req;
+    req.master_write_fd = master_write_fd;
+    req.master_read_fd = master_read_fd;
+    req.cols = cols;
+    req.rows = rows;
+    return syscall1(SYS_TERMINAL_SESSION, (int)(uintptr_t)&req);
+}
+
 void yield(void)
 {
     (void)syscall1(SYS_YIELD, 0);

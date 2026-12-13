@@ -17,12 +17,12 @@
 #define WIN_TOP 2
 #define WIN_BOT 21
 #define VIEW_TOP 3
-#define VIEW_BOT 18
+#define VIEW_BOT 19
 #define VIEW_ROWS (VIEW_BOT - VIEW_TOP + 1)
 #define STATUS_Y 20
 #define SB_X 70
-#define CLOSE_X0 69
-#define CLOSE_X1 71
+#define CLOSE_X0 70
+#define CLOSE_X1 72
 #define TERM_W (SB_X - 1 - (WIN_X0 + 2) + 1)
 #define TERM_MAX_LINES 200
 
@@ -37,6 +37,45 @@ static int g_CurRow = 0;
 static int g_CurCol = 0;
 static unsigned char g_CurAttr = 0x07;
 static int g_ScrollBack = 0; // lines scrolled up from the bottom
+
+// --- damage tracking ---
+// draw() only recomposes/presents regions whose source data changed.
+//   dirty_terminal: shell output fed the terminal model (term_feed)
+//   dirty_scroll:   viewport offset actually changed (wheel/drag/PgUp/PgDn,
+//                   guarded by a before/after comparison at each site)
+//   dirty_pointer:  mouse cell moved (nothing else is recomposed)
+//   dirty_chrome:   window frame/title/close button (forces dependents)
+//   dirty_status:   status line text (shell starting/dead/running)
+typedef struct {
+    int dirty_terminal;
+    int dirty_scroll;
+    int dirty_pointer;
+    int dirty_chrome;
+    int dirty_status;
+} DamageFlags;
+
+static DamageFlags g_Damage;
+
+static void damage_clear(void)
+{
+    memset(&g_Damage, 0, sizeof(g_Damage));
+}
+
+static void damage_all(void)
+{
+    g_Damage.dirty_terminal = 1;
+    g_Damage.dirty_scroll = 1;
+    g_Damage.dirty_pointer = 1;
+    g_Damage.dirty_chrome = 1;
+    g_Damage.dirty_status = 1;
+}
+
+static int damage_any(void)
+{
+    return g_Damage.dirty_terminal || g_Damage.dirty_scroll ||
+           g_Damage.dirty_pointer || g_Damage.dirty_chrome ||
+           g_Damage.dirty_status;
+}
 
 static int g_MouseX = 40;
 static int g_MouseY = 12;
@@ -232,6 +271,8 @@ static void term_csi_final(char fin)
 
 static void term_feed(const char* data, int len)
 {
+    if (len > 0)
+        g_Damage.dirty_terminal = 1;
     for (int i = 0; i < len; i++)
     {
         char c = data[i];
@@ -405,14 +446,25 @@ static void frame_puts(ScreenCell frame[25][80], int row, int col, const char* s
         frame_put(frame, row, col + i, s[i], attr);
 }
 
-static void draw(void)
-{
-    clamp_scroll();
-    int viewTop = g_TermLines - VIEW_ROWS - g_ScrollBack;
-    if (viewTop < 0)
-        viewTop = 0;
+// --- frame composition ---
+// g_Frame is a persistent composed frame: regions not damaged keep their
+// previous cells, so a pointer-only present only touches the old/new pointer
+// cells. g_FrameValid is cleared until the first successful compose+present.
 
-    ScreenCell (*frame)[80] = g_Frame;
+static int g_FrameValid = 0;
+static int g_PresentUnavailable = 0; // latched once present_frame() returns -1
+static SyscallFrame g_SysFrame;
+
+// Under-pointer cell (pre-inversion), so the pointer overlay is never
+// destructive: moving recomposes the restored cell before drawing anew.
+static ScreenCell g_PointerUnder;
+static int g_PointerFrameX = -1;
+static int g_PointerFrameY = -1;
+static int g_PointerValid = 0;
+
+static void compose_chrome(ScreenCell frame[25][80])
+{
+    // Desktop background.
     for (int y = 0; y < 25; y++)
         for (int x = 0; x < 80; x++)
         {
@@ -424,45 +476,33 @@ static void draw(void)
     for (int y = WIN_TOP; y <= WIN_BOT; y++)
         frame_fill(frame, y, WIN_X0, WIN_X1 - WIN_X0 + 1, ' ', 0x70);
 
-    // Top border + title + close button.
-    frame_put(frame, WIN_TOP, WIN_X0, (char)0xDA, 0x70);
-    for (int x = WIN_X0 + 1; x < WIN_X1; x++)
-        frame_put(frame, WIN_TOP, x, (char)0xC4, 0x70);
-    frame_put(frame, WIN_TOP, WIN_X1, (char)0xBF, 0x70);
-    frame_puts(frame, WIN_TOP, WIN_X0 + 3, " RazOS GUI ", 0x1F);
+    // Title bar: solid blue strip across the full top border, title at the
+    // left, close button flush against the right corner.
+    frame_fill(frame, WIN_TOP, WIN_X0, WIN_X1 - WIN_X0 + 1, ' ', 0x1F);
+    frame_put(frame, WIN_TOP, WIN_X0, (char)0xDA, 0x1F);
+    frame_put(frame, WIN_TOP, WIN_X1, (char)0xBF, 0x1F);
+    frame_puts(frame, WIN_TOP, WIN_X0 + 2, " RazOS GUI", 0x1F);
     frame_puts(frame, WIN_TOP, CLOSE_X0, "[X]", 0x4F);
 
-    // Side borders and status row borders.
+    // Side borders (terminal/status fills overwrite the interior).
     for (int y = VIEW_TOP; y <= VIEW_BOT; y++)
     {
         frame_put(frame, y, WIN_X0, (char)0xB3, 0x70);
         frame_put(frame, y, WIN_X1, (char)0xB3, 0x70);
     }
 
+    // Bottom border.
+    frame_put(frame, WIN_BOT, WIN_X0, (char)0xC0, 0x70);
+    for (int x = WIN_X0 + 1; x < WIN_X1; x++)
+        frame_put(frame, WIN_BOT, x, (char)0xC4, 0x70);
+    frame_put(frame, WIN_BOT, WIN_X1, (char)0xD9, 0x70);
+}
+
+static void compose_terminal(ScreenCell frame[25][80], int viewTop)
+{
     // Terminal viewport background.
     for (int y = VIEW_TOP; y <= VIEW_BOT; y++)
         frame_fill(frame, y, WIN_X0 + 1, SB_X - (WIN_X0 + 1), ' ', 0x07);
-
-    // Scrollbar track + thumb.
-    {
-        int trackH = VIEW_ROWS;
-        int thumbSize = (g_TermLines > 0) ? (VIEW_ROWS * VIEW_ROWS) / g_TermLines : VIEW_ROWS;
-        if (thumbSize < 1)
-            thumbSize = 1;
-        if (thumbSize > trackH)
-            thumbSize = trackH;
-        int ms = max_scroll_back();
-        int thumbStart = 0;
-        if (ms > 0)
-            thumbStart = ((ms - g_ScrollBack) * (trackH - thumbSize)) / ms;
-        for (int r = 0; r < trackH; r++)
-        {
-            if (r >= thumbStart && r < thumbStart + thumbSize)
-                frame_put(frame, VIEW_TOP + r, SB_X, (char)0xDB, 0x04);
-            else
-                frame_put(frame, VIEW_TOP + r, SB_X, ':', 0x70);
-        }
-    }
 
     // Terminal lines.
     for (int r = 0; r < VIEW_ROWS; r++)
@@ -477,43 +517,83 @@ static void draw(void)
             frame_put(frame, VIEW_TOP + r, WIN_X0 + 2 + cix, ch, cell->attr);
         }
     }
+}
 
-    // Status bar.
+static void compose_scrollbar(ScreenCell frame[25][80])
+{
+    int trackH = VIEW_ROWS;
+    int thumbSize = (g_TermLines > 0) ? (VIEW_ROWS * VIEW_ROWS) / g_TermLines : VIEW_ROWS;
+    if (thumbSize < 1)
+        thumbSize = 1;
+    if (thumbSize > trackH)
+        thumbSize = trackH;
+    int ms = max_scroll_back();
+    int thumbStart = 0;
+    if (ms > 0)
+        thumbStart = ((ms - g_ScrollBack) * (trackH - thumbSize)) / ms;
+    for (int r = 0; r < trackH; r++)
     {
-        const char* msg = g_ShellPid < 0 && !g_ShellDead
-            ? "Starting shell..."
-            : (g_ShellDead
-                ? "[shell exited]  Ctrl+Q or click [X] to quit"
-                : "Wheel: scroll   Drag scrollbar   Ctrl+Q: quit");
-        int width = WIN_X1 - WIN_X0 - 1;
-        frame_fill(frame, STATUS_Y, WIN_X0 + 1, width, ' ', 0x07);
-        for (int i = 0; i < width && msg[i]; i++)
-            frame_put(frame, STATUS_Y, WIN_X0 + 1 + i, msg[i], 0x07);
+        if (r >= thumbStart && r < thumbStart + thumbSize)
+            frame_put(frame, VIEW_TOP + r, SB_X, (char)0xDB, 0x4F);
+        else
+            frame_put(frame, VIEW_TOP + r, SB_X, (char)0xB3, 0x78);
     }
+}
 
-    // Bottom border.
-    frame_put(frame, WIN_BOT, WIN_X0, (char)0xC0, 0x70);
-    for (int x = WIN_X0 + 1; x < WIN_X1; x++)
-        frame_put(frame, WIN_BOT, x, (char)0xC4, 0x70);
-    frame_put(frame, WIN_BOT, WIN_X1, (char)0xD9, 0x70);
+static void compose_status(ScreenCell frame[25][80])
+{
+    const char* msg = g_ShellPid < 0 && !g_ShellDead
+        ? "Starting shell..."
+        : (g_ShellDead
+            ? "[shell exited]  Ctrl+Q or click [X] to quit"
+            : "Wheel: scroll   Drag scrollbar   Ctrl+Q: quit");
+    int width = WIN_X1 - WIN_X0 - 1;
+    frame_fill(frame, STATUS_Y, WIN_X0 + 1, width, ' ', 0x07);
+    for (int i = 0; i + 1 < width && msg[i]; i++)
+        frame_put(frame, STATUS_Y, WIN_X0 + 2 + i, msg[i], 0x07);
+}
 
-    // Mouse pointer overlay (invert attributes, preserve character).
+static void remove_pointer_overlay(ScreenCell frame[25][80])
+{
+    if (g_PointerValid && g_PointerFrameY >= 0 && g_PointerFrameY < 25 &&
+        g_PointerFrameX >= 0 && g_PointerFrameX < 80)
+        frame[g_PointerFrameY][g_PointerFrameX] = g_PointerUnder;
+    g_PointerValid = 0;
+    g_PointerFrameX = -1;
+    g_PointerFrameY = -1;
+}
+
+// Mouse pointer overlay: attribute-invert only, never destructive to the
+// character underneath (the pre-inversion cell is saved and restored).
+static void compose_pointer(ScreenCell frame[25][80])
+{
+    remove_pointer_overlay(frame);
     if (g_MouseY >= 0 && g_MouseY < 25 && g_MouseX >= 0 && g_MouseX < 80)
     {
         ScreenCell* pc = &frame[g_MouseY][g_MouseX];
-        pc->attr = (unsigned char)(((pc->attr & 0x0F) << 4) | ((pc->attr >> 4) & 0x0F));
+        g_PointerUnder = *pc;
+        // Swap fg/bg nibbles (inversion) but mask to 3 bits so the blink
+        // bit (bit 7) is never set by inverting a bright-fg cell.
+        pc->attr = (unsigned char)(((pc->attr & 0x07) << 4) | ((pc->attr >> 4) & 0x07));
+        g_PointerFrameX = g_MouseX;
+        g_PointerFrameY = g_MouseY;
+        g_PointerValid = 1;
     }
+}
 
+// Fallback when SYS_PRESENT_FRAME is unavailable (present_frame() == -1,
+// e.g. a kernel built before the syscall landed): the previous batched
+// ANSI differential emit against g_Shadow, one write per frame.
+static void emit_ansi_fallback(ScreenCell frame[25][80], int viewTop)
+{
     // Text cursor placement target.
     int curScreenRow = VIEW_TOP + (g_CurRow - viewTop);
     int curScreenCol = WIN_X0 + 2 + g_CurCol;
     int cursorVisible = (!g_ShellDead && curScreenRow >= VIEW_TOP && curScreenRow <= VIEW_BOT &&
                          curScreenCol >= WIN_X0 + 2 && curScreenCol < SB_X);
 
-    // Differential emit: update only changed cells, batched into one write.
     unsigned char curAttr = 0xFF;
     int lastRow = -1, lastCol = -1;
-    int changed = 0;
     for (int y = 0; y < 25; y++)
     {
         for (int x = 0; x < 80; x++)
@@ -532,13 +612,11 @@ static void draw(void)
             out_ch(n->ch ? n->ch : ' ');
             lastRow = y;
             lastCol = x + 1;
-            changed = 1;
         }
     }
 
     // Always place cursor at the logical position (or park it) so the
-    // hardware cursor matches the terminal state. Emitting this only when
-    // cells changed would leave a stale cursor after mouse-only moves.
+    // hardware cursor matches the terminal state.
     if (cursorVisible)
         out_cup(curScreenRow, curScreenCol);
     else
@@ -550,7 +628,91 @@ static void draw(void)
         for (int x = 0; x < 80; x++)
             g_Shadow[y][x] = frame[y][x];
     g_ShadowValid = 1;
-    (void)changed;
+}
+
+static void draw(void)
+{
+    int scrollBefore = g_ScrollBack;
+    clamp_scroll();
+    if (g_ScrollBack != scrollBefore)
+        g_Damage.dirty_scroll = 1;
+
+    if (!g_FrameValid)
+        damage_all();
+    if (!damage_any())
+        return;
+
+    int viewTop = g_TermLines - VIEW_ROWS - g_ScrollBack;
+    if (viewTop < 0)
+        viewTop = 0;
+
+    // Base regions under the pointer must be recomposed from a clean cell,
+    // so lift the overlay first and redraw it last.
+    int baseDamage = g_Damage.dirty_chrome || g_Damage.dirty_terminal ||
+                     g_Damage.dirty_scroll || g_Damage.dirty_status;
+    if (baseDamage)
+        remove_pointer_overlay(g_Frame);
+
+    if (g_Damage.dirty_chrome)
+    {
+        compose_chrome(g_Frame);
+        // Chrome overwrites the viewport/scrollbar/status interiors; their
+        // layers must be recomposed on top of it.
+        g_Damage.dirty_terminal = 1;
+        g_Damage.dirty_scroll = 1;
+        g_Damage.dirty_status = 1;
+        baseDamage = 1;
+    }
+    if (g_Damage.dirty_terminal || g_Damage.dirty_scroll)
+    {
+        compose_terminal(g_Frame, viewTop);
+        // Thumb size/position depend on both line count and scroll offset,
+        // so terminal output (which may grow the scrollback) moves it too.
+        compose_scrollbar(g_Frame);
+    }
+    if (g_Damage.dirty_status)
+        compose_status(g_Frame);
+
+    if (baseDamage || g_Damage.dirty_pointer)
+        compose_pointer(g_Frame);
+
+    // Text cursor: logical cell when the cursor row is in the viewport.
+    int curScreenRow = VIEW_TOP + (g_CurRow - viewTop);
+    int curScreenCol = WIN_X0 + 2 + g_CurCol;
+    int cursorVisible = (!g_ShellDead && curScreenRow >= VIEW_TOP && curScreenRow <= VIEW_BOT &&
+                         curScreenCol >= WIN_X0 + 2 && curScreenCol < SB_X);
+
+    if (!g_PresentUnavailable)
+    {
+        for (int y = 0; y < 25; y++)
+            for (int x = 0; x < 80; x++)
+                g_SysFrame.cells[y * 80 + x] = (unsigned short)(
+                    (unsigned char)(g_Frame[y][x].ch ? g_Frame[y][x].ch : ' ') |
+                    ((unsigned short)g_Frame[y][x].attr << 8));
+        g_SysFrame.cursor_x = cursorVisible ? curScreenCol : 0;
+        g_SysFrame.cursor_y = cursorVisible ? curScreenRow : 0;
+        g_SysFrame.cursor_visible = cursorVisible;
+
+        int rc = present_frame(&g_SysFrame);
+        if (rc >= 0)
+        {
+            // Keep the ANSI shadow in sync so a later fallback diffs
+            // against the last frame actually shown.
+            for (int y = 0; y < 25; y++)
+                for (int x = 0; x < 80; x++)
+                    g_Shadow[y][x] = g_Frame[y][x];
+            g_ShadowValid = 1;
+            damage_clear();
+            g_FrameValid = 1;
+            return;
+        }
+        if (rc == -1)
+            g_PresentUnavailable = 1; // absent syscall: stop retrying it
+    }
+
+    emit_ansi_fallback(g_Frame, viewTop);
+    damage_clear();
+    g_FrameValid = 1;
 }
 
 // --- shell child management ---
@@ -575,6 +737,11 @@ static int start_shell(void)
         close(outPipe[0]); close(outPipe[1]);
         return -1;
     }
+    // Mark the pair as the terminal session before dup2/spawn so the shell
+    // inherits slave ends with the viewport size (best-effort: the session
+    // still works over plain pipes if marking fails).
+    (void)terminal_session(inPipe[1], outPipe[0], TERM_W, VIEW_ROWS);
+
     dup2(inPipe[0], 0);
     dup2(outPipe[1], 1);
 
@@ -595,6 +762,7 @@ static int start_shell(void)
     g_OutRead = outPipe[0];
     g_ShellPid = pid;
     g_ShellDead = 0;
+    g_Damage.dirty_status = 1; // "Starting shell..." -> running help text
     return 0;
 }
 
@@ -627,6 +795,7 @@ int main(int argc, char** argv, char** envp)
         const char* msg = "gui: failed to start /bin/shell.elf\n";
         term_feed(msg, (int)strlen(msg));
         g_ShellDead = 1;
+        g_Damage.dirty_status = 1;
     }
 
     int dragging = 0;
@@ -665,6 +834,7 @@ int main(int argc, char** argv, char** envp)
                     // Pipe broken (shell exited): drop pending byte, stop forwarding.
                     pendCh = -1;
                     g_ShellDead = 1;
+                    g_Damage.dirty_status = 1;
                 }
             }
 
@@ -684,7 +854,10 @@ int main(int argc, char** argv, char** envp)
                 g_ScrollBack -= VIEW_ROWS;
                 clamp_scroll();
                 if (g_ScrollBack != oldScroll)
+                {
+                    g_Damage.dirty_scroll = 1;
                     activity = 1;
+                }
             }
             else if (ch == 0x87) // PgUp sentinel
             {
@@ -692,7 +865,10 @@ int main(int argc, char** argv, char** envp)
                 g_ScrollBack += VIEW_ROWS;
                 clamp_scroll();
                 if (g_ScrollBack != oldScroll)
+                {
+                    g_Damage.dirty_scroll = 1;
                     activity = 1;
+                }
             }
             else if (ch == 0x8A || ch == 0x8B)
             {
@@ -730,6 +906,7 @@ int main(int argc, char** argv, char** envp)
                 if (waitpid(g_ShellPid, &st, WNOHANG) == g_ShellPid)
                     g_ShellStatus = st;
                 g_ShellDead = 1;
+                g_Damage.dirty_status = 1;
                 close(g_OutRead);
                 g_OutRead = -1;
                 activity = 1;
@@ -742,6 +919,7 @@ int main(int argc, char** argv, char** envp)
             {
                 g_ShellDead = 1;
                 g_ShellStatus = st;
+                g_Damage.dirty_status = 1;
                 activity = 1;
             }
         }
@@ -752,50 +930,72 @@ int main(int argc, char** argv, char** envp)
         SyscallMouseEvent ev;
         while (mouse_read(&ev) > 0)
         {
-            if (ev.x != g_MouseX || ev.y != g_MouseY)
+            // Position authority is the kernel's absolute cell position
+            // (ev.x/ev.y, accumulated there from raw counts with clamping).
+            // Re-deriving position from deltas in the GUI duplicated that
+            // scaling and drifted from it (highlight offset, scrollbar
+            // hit-test misses at the edges).
+            int newX = ev.x;
+            int newY = ev.y;
+            if (newX < 0) newX = 0;
+            if (newX > 79) newX = 79;
+            if (newY < 0) newY = 0;
+            if (newY > 24) newY = 24;
+            if (newX != g_MouseX || newY != g_MouseY)
+            {
+                g_MouseX = newX;
+                g_MouseY = newY;
                 mouseMoved = 1;
-            g_MouseX = ev.x;
-            g_MouseY = ev.y;
+                g_Damage.dirty_pointer = 1; // mouse-only move: pointer damage only
+            }
 
             if (ev.wheel != 0)
             {
                 // wheel up (+): view older lines; wheel down (-): newer lines
-                g_ScrollBack += ev.wheel * 2;
+                int oldScroll = g_ScrollBack;
+                g_ScrollBack += ev.wheel * 3;
                 clamp_scroll();
-                activity = 1;
+                if (g_ScrollBack != oldScroll)
+                {
+                    g_Damage.dirty_scroll = 1;
+                    activity = 1;
+                }
             }
 
-            int pressed = (ev.buttons & 1) && !(prevButtons & 1);
+            // Edge detection: ev.pressed (new) is authoritative when set;
+            // fall back to the prevButtons edge when it is 0 (older kernel
+            // or a plain move event while the button is held).
+            int pressed = (ev.pressed & 1) || ((ev.buttons & 1) && !(prevButtons & 1));
             if (pressed)
             {
-                if (ev.y == WIN_TOP && ev.x >= CLOSE_X0 && ev.x <= CLOSE_X1)
+                if (g_MouseY == WIN_TOP && g_MouseX >= CLOSE_X0 && g_MouseX <= CLOSE_X1)
                     quit = 1;
-                else if (ev.x >= SB_X - 1 && ev.x <= SB_X + 1 &&
-                         ev.y >= VIEW_TOP && ev.y <= VIEW_BOT)
+                else if (g_MouseX >= SB_X - 2 && g_MouseX <= SB_X + 2 &&
+                         g_MouseY >= VIEW_TOP && g_MouseY <= VIEW_BOT)
                 {
                     dragging = 1;
                     activity = 1;
                 }
             }
 
-            if (dragging)
+            if (dragging && ((ev.released & 1) || !(ev.buttons & 1)))
             {
-                if (ev.buttons & 1)
+                dragging = 0;
+                activity = 1;
+            }
+            else if (dragging)
+            {
+                int oldScroll = g_ScrollBack;
+                int ms = max_scroll_back();
+                int trackH = VIEW_ROWS;
+                int rel = g_MouseY - VIEW_TOP;
+                if (rel < 0) rel = 0;
+                if (rel > trackH - 1) rel = trackH - 1;
+                g_ScrollBack = ms - (ms > 0 ? (rel * ms) / (trackH - 1) : 0);
+                clamp_scroll();
+                if (g_ScrollBack != oldScroll)
                 {
-                    int oldScroll = g_ScrollBack;
-                    int ms = max_scroll_back();
-                    int trackH = VIEW_ROWS;
-                    int rel = ev.y - VIEW_TOP;
-                    if (rel < 0) rel = 0;
-                    if (rel > trackH - 1) rel = trackH - 1;
-                    g_ScrollBack = ms - (ms > 0 ? (rel * ms) / (trackH - 1) : 0);
-                    clamp_scroll();
-                    if (g_ScrollBack != oldScroll)
-                        activity = 1;
-                }
-                else
-                {
-                    dragging = 0;
+                    g_Damage.dirty_scroll = 1;
                     activity = 1;
                 }
             }

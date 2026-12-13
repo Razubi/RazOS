@@ -40,6 +40,8 @@
 #define SYS_IOCTL       33
 #define SYS_BRK         34
 #define SYS_MOUSE       35
+#define SYS_PRESENT_FRAME 36
+#define SYS_TERMINAL_SESSION 37
 
 // Mouse event snapshot (SYS_MOUSE). x/y are text-cell coordinates (80x25).
 typedef struct {
@@ -49,7 +51,39 @@ typedef struct {
     int dy;
     int wheel;    // accumulated wheel delta since last poll (+up / -down)
     int buttons;  // bit0=left, bit1=right, bit2=middle
+    int pressed;  // bit mask (same bits as buttons): went down since last poll
+    int released; // bit mask (same bits as buttons): went up since last poll
 } SyscallMouseEvent;
+
+// Full 80x25 text frame for SYS_PRESENT_FRAME (arg1 = SyscallFrame*).
+// Cell packing (little-endian): low byte = char, high byte = VGA attr.
+typedef struct {
+    unsigned short cells[2000];
+    int cursor_x;
+    int cursor_y;
+    int cursor_visible; // nonzero = show hardware cursor at cursor_x/cursor_y
+} SyscallFrame;
+
+// Terminal-session marking for SYS_TERMINAL_SESSION (arg1 = SyscallTerminalSession*).
+// Marks a pipe pair as a GUI<->shell terminal session (PTY-like endpoint):
+// master_write_fd = write end fed to the child's stdin, master_read_fd = read
+// end receiving the child's stdout. cols/rows = terminal size (0 = default).
+typedef struct {
+    int master_write_fd;
+    int master_read_fd;
+    unsigned short cols;
+    unsigned short rows;
+} SyscallTerminalSession;
+
+// Window size for TIOCGWINSZ/TIOCSWINSZ ioctls on terminal-session fds.
+#define TIOCGWINSZ 0x5413
+#define TIOCSWINSZ 0x5414
+typedef struct {
+    unsigned short ws_row;
+    unsigned short ws_col;
+    unsigned short ws_xpixel;
+    unsigned short ws_ypixel;
+} SyscallWinSize;
 
 // Signal numbers (subset).
 #define SIGHUP      1

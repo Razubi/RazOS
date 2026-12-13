@@ -27,6 +27,9 @@ void keyboard_flush(void);
 
 // Enqueue a raw byte into the stdin ring (used by the mouse driver to
 // deliver wheel sentinels 0x8A (up) / 0x8B (down) to text-mode readers).
+// The mouse driver only enqueues a sentinel while no frame owner (GUI) is
+// active; with a frame owner active the wheel arrives solely via SYS_MOUSE.
+// Ring semantics are otherwise unchanged.
 void keyboard_enqueue_byte(uint8_t byte);
 
 // Minimal console termios (SYS_IOCTL TCGETS/TCSETS on fd 0).

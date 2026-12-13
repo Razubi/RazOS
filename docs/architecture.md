@@ -101,3 +101,12 @@ The codebase also contains in-progress VFS refactor work (pipes/per-process FD t
 - `crt0` + `libuser` + syscall wrappers.
 - Shell (`src/userland/shell/shell.c`) provides interactive commands and launches ELF programs.
 - User binaries are built as ELF images and included in the disk image (`/bin/*.elf`).
+
+## Update A-0.1 display/input
+
+- Presentation boundary: the GUI composes a full 80x25 frame (`SyscallFrame`) in user memory and presents it via `SYS_PRESENT_FRAME`; the kernel VGA layer (`VGA_present_frame`) diff-copies it against a shadow buffer, sets the hardware cursor once per frame, and holds a frame-owner flag while the GUI owns the screen (legacy console writers back off). The GUI no longer composites via stdout ANSI escapes (ANSI remains only as a fallback).
+- Input: wheel + raw mouse deltas (`dx`/`dy`) arrive on the single `SYS_MOUSE` snapshot; the GUI is the sole wheel consumer in GUI mode and applies scroll/clamp policy. Button state reports level (`buttons`) plus edge masks (`pressed`/`released`).
+- Sessions: kernel pipe pairs backing a terminal session carry window size (default 61x16) and a raw-mode flag — PTY-like plumbing, not yet a full PTY line discipline.
+- GUI structure: decomposed into terminal/chrome/scrollbar/status/pointer composition with damage-scoped redraws; the pointer is a non-destructive overlay composed at present time.
+
+Details, invariants, API summary, and verification checklist: `docs/update-a-0-1.md`.
