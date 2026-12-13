@@ -1,0 +1,103 @@
+# RazOS Architecture
+
+## Overview
+
+RazOS is a 32-bit x86 (i686) monolithic-kernel hobby OS.
+
+Boot chain:
+1. **Stage 1** MBR boot sector
+2. **Stage 2** bootloader (FAT-aware, loads kernel ELF)
+3. **Kernel** (`src/kernel/main.c`) initializes subsystems
+4. **Userland GUI** starts as a ring-3 task; it hosts the shell in a terminal window
+
+## Source layout (runtime-relevant)
+
+- `src/bootloader/` - stage1/stage2 bootloader
+- `src/kernel/arch/i686/` - GDT/IDT/ISR/IRQ/PIC/timer/serial/VGA/CPU entry
+- `src/kernel/memory/` - PMM, paging, kernel heap
+- `src/kernel/scheduler/` - task scheduler/process state
+- `src/kernel/fs/` - FAT + ELF loading
+- `src/kernel/hal/` - VFS layer
+- `src/kernel/drivers/` - ATA, keyboard
+- `src/kernel/userland/` - embedded/userland loading helpers
+- `src/libs/syscall/` - shared syscall ABI header
+- `src/userland/` - shell, GUI, libuser, user programs
+
+## Boot and initialization
+
+`start(BootParams*)` (kernel main; `kernel/linker.ld` `ENTRY(start)`) performs:
+- HAL initialization (GDT/IDT/ISR/IRQ/PIC, serial, keyboard, VGA, timer)
+- paging init; kernel heap init; PMM init
+- ATA + FAT init (non-fatal on failure)
+- scheduler init
+- load embedded userland ELF (first program in `src/userland/SConscript`, currently `gui`); create task
+- create minimal ring-3 `worker` demo task
+- dispatch into scheduler
+
+If FAT/disk init fails, the kernel still continues; userland and shell can run from memory, disk-backed programs can't load.
+
+## Memory
+
+### Physical memory (PMM)
+- 4 KiB frame bitmap allocator (`memory/pmm.c`).
+- Reserves low 16 MiB for kernel/early allocations.
+- Allocates frames in the identity-mapped range.
+
+### Virtual memory (paging)
+- Paging enabled with 32 MiB identity map (`memory/paging.c`).
+- Per-process page directories are created by cloning/sharing kernel PDEs for the identity-mapped region.
+- ELF segments are mapped into process address spaces using PMM-allocated frames.
+
+### Kernel heap
+- Fixed-size kernel heap (`memory/heap.c`) used by kernel subsystems and task stacks.
+
+### Current limitations
+- No full isolated VM design (identity-mapped shared model).
+- No guard pages for heap; no user `mmap`. (User heap uses `sbrk`/`brk`; user stack is fixed.)
+- No full VMA/frame-ownership tracker (destroy walks user PDEs and frees PMM frames >= 16 MiB).
+
+## Processes and scheduling
+
+### Tasks
+- Task table with PID/PPID/name/state/quantum/sleep/exit status.
+- Dynamic per-task kernel and user stacks (16 KiB each).
+- Ring-3 tasks enter via iret frame; context saved/restored from ISR stack frames.
+
+### Scheduler
+- Preemptive round-robin scheduling driven by PIT timer ticks.
+- Sleep/wake by tick deadlines.
+- `waitpid()` blocks parent until child exits (zombie reap).
+- `exec()` replaces current process image in-place (keeps PID/PPID/stacks/name).
+- `spawn()` creates a new process and prepares `argc/argv/envp` on the user stack.
+
+### Fault handling
+- User-mode page faults: logged and the offending task is terminated (exit status 139).
+- Kernel-mode page faults: kernel panic.
+
+## Syscalls and user/kernel boundary
+
+- `int 0x80` syscall ABI shared via `src/libs/syscall/syscall.h`.
+- Dispatcher: `src/kernel/arch/i686/isr.c`.
+- Userland wrappers: `src/userland/libuser/syscalls.c`.
+
+Current hardening:
+- Range/string checks for pointer args.
+- User buffer probing before kernel reads/writes in key syscalls.
+
+Current limitation:
+- Not full fault-safe `copy_from_user`/`copy_to_user` across all kernel/VFS/FS paths.
+
+## Filesystem / VFS
+
+- ATA PIO block driver (`drivers/ata.c`).
+- FAT filesystem (`fs/fat.c`) + ELF loader (`fs/elf.c`).
+- VFS layer (`hal/vfs.c`) provides fd-based I/O and path operations.
+- Per-process CWD is supported (scheduler-backed).
+
+The codebase also contains in-progress VFS refactor work (pipes/per-process FD tables) in the working tree; treat VFS behavior as evolving.
+
+## Userland
+
+- `crt0` + `libuser` + syscall wrappers.
+- Shell (`src/userland/shell/shell.c`) provides interactive commands and launches ELF programs.
+- User binaries are built as ELF images and included in the disk image (`/bin/*.elf`).

@@ -1,0 +1,484 @@
+import os
+import re
+import subprocess
+import tempfile
+import time
+from ctypes import LittleEndianStructure, c_uint8, c_uint16, c_uint32, sizeof
+from decimal import Decimal
+from io import SEEK_CUR, SEEK_SET
+from pathlib import Path
+from shutil import copy2
+
+from SCons.Action import Action
+from SCons.Builder import Builder
+from SCons.Environment import Environment
+
+from build_scripts.utility import FindIndex, GlobRecursive, IsFileName
+
+Import('mbr')
+Import('stage1')
+Import('stage2')
+Import('kernel')
+
+Import('TARGET_ENVIRONMENT')
+TARGET_ENVIRONMENT: Environment
+env:Environment = TARGET_ENVIRONMENT
+
+SECTOR_SIZE = 512
+FAT_FILESYSTEMS = ('fat12', 'fat16', 'fat32')
+
+def run(*command, env=None):
+    """
+    Runs a command and returns its output. If it fails, stops the build and shows the output.
+    """
+    command = [str(arg) for arg in command]
+    result = subprocess.run(command, env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    if result.returncode != 0:
+        raise RuntimeError(f"'{' '.join(command)}' failed with exit code {result.returncode}:\n{result.stdout}")
+    return result.stdout
+
+
+def generate_image_file(target: str, size_sectors: int):
+    with open(target, 'wb') as fout:
+        fout.write(bytes(size_sectors * SECTOR_SIZE))
+        fout.close()
+
+def create_filesystem(target: str, filesystem, reserved_sectors=0, offset=0, contents=None):
+    """
+    Formats the file system. For ext2, `contents` is a directory to fill it from (mke2fs -d), so the files
+    go in without mounting it.
+    """
+    if filesystem in FAT_FILESYSTEMS:
+        reserved_sectors += 1
+        if filesystem == 'fat32':
+            reserved_sectors += 1
+
+        run('mkfs.fat',
+            '-F', filesystem[3:],           # fat size
+            '-n', 'RAZOS',                  # label
+            '-R', reserved_sectors,         # reserved sectors
+            f'--offset={offset}',
+            target)
+    elif filesystem == 'ext2':
+        run('mkfs.ext2',
+            '-L', 'RAZOS',                  # label
+            '-E', f'offset={offset * SECTOR_SIZE}',
+            *(['-d', contents] if contents else []),
+            target)
+    else:
+        raise ValueError('Unsupported filesystem ' + filesystem)
+
+
+def find_symbol_in_map_file(map_file: str, symbol: str):
+    with map_file.open('r') as fmap:
+        for line in fmap:
+            if symbol in line:
+                match = re.search('0x([0-9a-fA-F]+)', line)
+                if match is not None:
+                    return int(match.group(1), base=16)
+    return None
+
+
+def install_stage1(target: str, stage1: str, stage2_offset, stage2_size, offset=0):
+    # find stage1 map file
+    map_file = Path(stage1).with_suffix('.map')
+    if not map_file.exists():
+        raise ValueError("Can't find " + map_file)
+    
+    entry_offset = find_symbol_in_map_file(map_file, '__entry_start')
+    if entry_offset is None:
+        raise ValueError("Can't find __entry_start symbol in map file " + str(map_file))
+    entry_offset -= 0x7c00
+
+    stage2_start = find_symbol_in_map_file(map_file, 'stage2_location')
+    if stage2_start is None:
+        raise ValueError("Can't find stage2_location symbol in map file " + str(map_file))
+    stage2_start -= 0x7c00
+
+    with open(stage1, 'rb') as fstage1:
+        with os.fdopen(os.open(target, os.O_WRONLY | os.O_CREAT), 'wb+') as ftarget:
+            ftarget.seek(offset * SECTOR_SIZE, SEEK_SET)
+
+            # write first 3 bytes jump instruction
+            ftarget.write(fstage1.read(3))
+
+            # write starting at entry_offset (end of header)
+            fstage1.seek(entry_offset - 3, SEEK_CUR)
+            ftarget.seek(entry_offset - 3, SEEK_CUR)
+            ftarget.write(fstage1.read())
+
+            # write location of stage2
+            ftarget.seek(offset * SECTOR_SIZE + stage2_start, SEEK_SET)
+            ftarget.write(stage2_offset.to_bytes(4, byteorder='little'))
+            ftarget.write(stage2_size.to_bytes(1, byteorder='little'))
+
+def install_stage2(target: str, stage2: str, offset=0, limit=None):
+    with open(stage2, 'rb') as fstage2:
+        with os.fdopen(os.open(target, os.O_WRONLY | os.O_CREAT), 'wb+') as ftarget:
+            ftarget.seek(offset * SECTOR_SIZE, SEEK_SET)
+            ftarget.write(fstage2.read())
+
+def image_files(kernel, files, env, programs=()):
+    """
+    What goes into the file system: the kernel in /boot, user programs in /bin,
+    and everything under image/root.
+    Returns (path in the image, source path or None for a directory) pairs, parents first.
+    """
+    entries = [('boot', None), ('boot/' + os.path.basename(kernel), kernel)]
+    src_root = env['BASEDIR']
+
+    if programs:
+        entries.append(('bin', None))
+        for prog in programs:
+            entries.append(('bin/' + os.path.basename(str(prog)), str(prog)))
+
+    for file in files:
+        file_src = file.srcnode().path
+        file_rel = os.path.relpath(file_src, src_root)
+        entries.append((file_rel, None if os.path.isdir(file_src) else file_src))
+    return entries
+
+
+def copy_files_mtools(image: str, entries, offset=0):
+    """Copies files into a FAT partition with mtools, without mounting it."""
+    # mtools addresses a partition inside a disk image as image@@<byte offset>
+    target = image if offset == 0 else f'{image}@@{offset * SECTOR_SIZE}'
+    # skip mtools' sanity check on the disk geometry, which an image file doesn't have
+    mtools_env = dict(os.environ, MTOOLS_SKIP_CHECK='1')
+    for path, src in entries:
+        if src is None:
+            print('    ... creating directory', path)
+            run('mmd', '-i', target, '::' + path, env=mtools_env)
+        else:
+            print('    ... copying', path)
+            run('mcopy', '-i', target, src, '::' + path, env=mtools_env)
+
+
+def copy_files_to_dir(root: str, entries):
+    for path, src in entries:
+        dst = os.path.join(root, path)
+        if src is None:
+            print('    ... creating directory', path)
+            os.makedirs(dst, exist_ok=True)
+        else:
+            print('    ... copying', path)
+            copy2(src, dst)
+
+
+def create_filesystem_mountless(target: str, filesystem, entries, offset=0):
+    """
+    Creates the file system with the files already in it, without mounting anything: no sudo, and it
+    works in containers, in WSL and on macOS.
+    """
+    if filesystem in FAT_FILESYSTEMS:
+        create_filesystem(target, filesystem, offset=offset)
+        copy_files_mtools(target, entries, offset=offset)
+    elif filesystem == 'ext2':
+        # mke2fs fills a new file system from a directory, so gather the files in one first
+        with tempfile.TemporaryDirectory() as contents:
+            copy_files_to_dir(contents, entries)
+            create_filesystem(target, filesystem, offset=offset, contents=contents)
+    else:
+        raise ValueError(f"mountMethod 'mountless' doesn't support {filesystem}; use 'guestfs' or 'mount'")
+
+
+def build_floppy(image, stage1, stage2, kernel, files, env, programs=()):
+    size_sectors = 2880
+    stage2_size = os.stat(stage2).st_size
+    stage2_sectors = (stage2_size + SECTOR_SIZE - 1) // SECTOR_SIZE
+    
+    generate_image_file(image, size_sectors)
+
+    print(f"> formatting file using fat12...")
+    create_filesystem(image, 'fat12', stage2_sectors)
+
+    print(f"> installing stage1...")
+    install_stage1(image, stage1, stage2_offset=1, stage2_size=stage2_sectors)
+
+    print(f"> installing stage2...")
+    install_stage2(image, stage2, offset=1)
+
+    print(f"> copying files...")
+    copy_files_mtools(image, image_files(kernel, files, env, programs))
+
+
+# On-disk layout of the master boot record, the first sector of a partitioned disk.
+# ctypes packs these exactly like the equivalent C structs with __attribute__((packed)).
+
+class CHSAddress(LittleEndianStructure):
+    """
+    A sector address in cylinder/head/sector form, as stored in a partition entry (3 bytes).
+    The 10-bit cylinder is split: its top 2 bits share a byte with the 6-bit sector.
+    """
+    _pack_ = 1
+    _layout_ = 'ms'
+    _fields_ = [
+        ('head',          c_uint8),
+        ('sector',        c_uint8, 6),      # starts at 1
+        ('cylinder_high', c_uint8, 2),      # bits 8-9 of the cylinder
+        ('cylinder_low',  c_uint8),         # bits 0-7 of the cylinder
+    ]
+
+class PartitionEntry(LittleEndianStructure):
+    _pack_ = 1
+    _layout_ = 'ms'
+    _fields_ = [
+        ('attributes',  c_uint8),           # 0x80 = active (bootable)
+        ('chs_start',   CHSAddress),
+        ('type',        c_uint8),           # see PARTITION_TYPES
+        ('chs_end',     CHSAddress),
+        ('lba_start',   c_uint32),
+        ('size',        c_uint32),          # in sectors
+    ]
+
+class MBR(LittleEndianStructure):
+    _pack_ = 1
+    _layout_ = 'ms'
+    _fields_ = [
+        ('boot_code',       c_uint8 * 440),
+        ('disk_signature',  c_uint32),      # some operating systems use it to tell disks apart
+        ('reserved',        c_uint16),
+        ('partitions',      PartitionEntry * 4),
+        ('boot_signature',  c_uint16),      # 0xAA55
+    ]
+
+assert sizeof(CHSAddress) == 3
+assert sizeof(PartitionEntry) == 16
+assert sizeof(MBR) == SECTOR_SIZE
+
+PARTITION_ACTIVE = 0x80
+MBR_BOOT_SIGNATURE = 0xAA55
+
+# MBR partition type for each file system
+PARTITION_TYPES = {
+    'fat12': 0x01,
+    'fat16': 0x0E,      # FAT16, LBA addressing
+    'fat32': 0x0C,      # FAT32, LBA addressing
+    'ext2':  0x83,      # Linux
+}
+
+
+def read_mbr(target: str) -> MBR:
+    with open(target, 'rb') as ftarget:
+        return MBR.from_buffer_copy(ftarget.read(sizeof(MBR)))
+
+
+def write_mbr(target: str, mbr: MBR):
+    with open(target, 'r+b') as ftarget:
+        ftarget.write(bytes(mbr))
+
+
+def lba_to_chs(lba: int, total_sectors: int) -> CHSAddress:
+    """
+    Converts a sector number to the CHS address used in partition entries.
+
+    The geometry is the one most BIOSes come up with for LBA disks ("LBA-assist" translation):
+    63 sectors per track, and the fewest heads (16, 32, 64, 128 or 255) that keep the disk
+    within 1024 cylinders.
+
+    A disk image has no geometry of its own, so BIOSes also look at the partition table: the
+    partition's end address gives the number of heads and sectors per track. For that to work,
+    addresses after the last whole cylinder (or past cylinder 1023) are replaced with the last
+    sector of the last whole cylinder. Those sectors can only be reached with LBA.
+    """
+    sectors = 63
+    heads = 16
+    while heads < 255 and total_sectors > 1024 * heads * sectors:
+        heads = min(heads * 2, 255)
+
+    last_cylinder = min(1023, total_sectors // (heads * sectors) - 1)
+    cylinder = lba // (heads * sectors)
+    if cylinder > last_cylinder:
+        cylinder, head, sector = last_cylinder, heads - 1, sectors
+    else:
+        head = (lba // sectors) % heads
+        sector = lba % sectors + 1      # sectors start at 1
+
+    return CHSAddress(head=head,
+                      sector=sector,
+                      cylinder_high=cylinder >> 8,
+                      cylinder_low=cylinder & 0xFF)
+
+
+def create_partition_table(target: str, start: int, filesystem: str):
+    """
+    Writes an MBR partition table with a single active partition, from `start` to the end of the disk.
+    """
+    total_sectors = os.path.getsize(target) // SECTOR_SIZE
+    if total_sectors <= start:
+        raise ValueError(f"imageSize is too small, the partition starts at {start * SECTOR_SIZE // 1024} KiB")
+    end = total_sectors - 1
+
+    mbr = read_mbr(target)
+    mbr.disk_signature = int.from_bytes(os.urandom(4), 'little')
+    mbr.reserved = 0
+    mbr.partitions[0] = PartitionEntry(attributes=PARTITION_ACTIVE,
+                                       chs_start=lba_to_chs(start, total_sectors),
+                                       type=PARTITION_TYPES[filesystem],
+                                       chs_end=lba_to_chs(end, total_sectors),
+                                       lba_start=start,
+                                       size=end - start + 1)
+    for i in range(1, 4):
+        mbr.partitions[i] = PartitionEntry()        # the other 3 entries stay empty
+    mbr.boot_signature = MBR_BOOT_SIGNATURE
+    write_mbr(target, mbr)
+
+
+def install_mbr(target: str, mbr_code: str):
+    """
+    Writes the MBR boot code into the first sector, in front of the partition table.
+    """
+    with open(mbr_code, 'rb') as fmbr:
+        code = fmbr.read()
+
+    mbr = read_mbr(target)
+    if len(code) > len(mbr.boot_code):
+        raise ValueError(f"MBR code is {len(code)} bytes, only {len(mbr.boot_code)} fit in front of the partition table")
+
+    # pad with zeros, so nothing from a previous MBR is left behind
+    mbr.boot_code[:] = code.ljust(len(mbr.boot_code), b'\0')
+    write_mbr(target, mbr)
+
+
+def mount_fs(image: str, mount_dir: str, mount_method: str):
+    if mount_method == 'guestfs':
+        run('guestmount', '--add', image, '--mount', '/dev/sda1', mount_dir)
+        return None
+    elif mount_method == 'mount':
+        # sudo asks for your password itself, on the terminal, if it needs it
+        loop_device = run('sudo', 'losetup', '--find', '--show', '--partscan', image).strip()
+        run('sudo', 'mount', '-o', f'uid={os.getuid()},sync', loop_device + 'p1', mount_dir)
+        return loop_device
+    else:
+        raise ValueError("Unknown mount method - " + mount_method)
+
+
+def unmount_fs(mount_dir: str, mount_method, mount_token):
+    time.sleep(2)
+    if mount_method == 'guestfs':
+        run('fusermount', '-u', mount_dir)
+    else:
+        run('sudo', 'umount', mount_dir)
+        run('sudo', 'losetup', '--detach', mount_token)
+        time.sleep(1)
+
+
+def build_disk(image, mbr, stage1, stage2, kernel, files, env, programs=()):
+    size_sectors = (env['imageSize'] + SECTOR_SIZE - 1) // SECTOR_SIZE
+    file_system = env['imageFS']
+    mount_method = env['mountMethod']
+    partition_offset = 2048
+
+    stage1_size = os.stat(stage1).st_size
+    stage2_size = os.stat(stage2).st_size
+    stage2_sectors = (stage2_size + SECTOR_SIZE - 1) // SECTOR_SIZE
+
+    generate_image_file(image, size_sectors)
+
+    # create partition table
+    print(f"> creating partition table...")
+    create_partition_table(image, partition_offset, file_system)
+
+    print(f"> installing MBR...")
+    install_mbr(image, mbr)
+
+    entries = image_files(kernel, files, env, programs)
+
+    # create file system
+    if mount_method == 'mountless':
+        print(f"> creating the {file_system} file system with the files in it...")
+        create_filesystem_mountless(image, file_system, entries, offset=partition_offset)
+    else:
+        print(f"> formatting file using {file_system}...")
+        create_filesystem(image, file_system, offset=partition_offset)
+
+    # install stage1
+    print(f"> installing stage1...")
+    install_stage1(image, stage1, offset=partition_offset, stage2_offset=1, stage2_size=stage2_sectors)
+ 
+    # install stage2
+    print(f"> installing stage2...")
+    install_stage2(image, stage2, offset=1, limit=partition_offset)
+
+    if mount_method == 'mountless':
+        return
+
+    tempdir_name = 'tmp_mount_{0}'.format(int(time.time()))
+    tempdir = os.path.join('/tmp', tempdir_name)
+    mounted = False
+    mount_token = None
+    try:
+        # mount
+        os.mkdir(tempdir)
+
+        print(f"> mounting image to {tempdir}...")
+        mount_token = mount_fs(image, tempdir, mount_method)
+        mounted = True
+
+        print(f"> copying files...")
+        copy_files_to_dir(tempdir, entries)
+
+    finally:
+        print("> cleaning up...")
+        # only unmount if mounting worked, otherwise the real error gets buried under retries
+        for tries in range(5 if mounted else 0):
+            try:
+                unmount_fs(tempdir, mount_method, mount_token)
+                break
+            except BaseException as ex:
+                print('    ... attempt', tries, 'to unmount failed:', ex)
+                time.sleep(5)
+        if os.path.isdir(tempdir):
+            os.rmdir(tempdir)
+
+
+def build_image(target, source, env):
+    mbr = str(source[0])
+    stage1 = str(source[1])
+    stage2 = str(source[2])
+    kernel = str(source[3])
+
+    # User programs are passed as a space-separated Environment variable so
+    # that image/root globbing stays simple (SCons stringifies variables).
+    programs = env['USER_PROGRAMS'].split()
+    # sources layout: mbr, stage1, stage2, kernel, <root files>, <user programs>
+    root_file_count = int(env['ROOT_FILE_COUNT'])
+    files = source[4:4 + root_file_count]
+
+    image = str(target[0])
+    if env['imageType'] == 'floppy':
+        build_floppy(image, stage1, stage2, kernel, files, env, programs)
+    elif env['imageType'] == 'disk':
+        build_disk(image, mbr, stage1, stage2, kernel, files, env, programs)
+    else:
+        raise ValueError('Unknown image type ' + env['imageType'])
+
+
+# Setup image target
+root = env.Dir('root')
+root_content = GlobRecursive(env, '*', root)
+inputs = [mbr, stage1, stage2, kernel] + root_content
+
+output_fmt = 'img'
+# if env['imageType'] == 'qcow3':
+#     output_fmt = 'qcow3'
+
+output = f'image.{output_fmt}'
+
+# varlist: also rebuild when the image options change, not just the input files
+program_paths = env['USER_PROGRAM_PATHS'].split()
+program_nodes = [env.File(p) for p in program_paths]
+
+image = env.Command(output, inputs + program_nodes,
+                    action=Action(build_image, 'Creating disk image...',
+                                  varlist=['imageType', 'imageFS', 'imageSize', 'mountMethod']),
+                    BASEDIR=root.srcnode().path,
+                    USER_PROGRAMS=' '.join(program_paths),
+                    ROOT_FILE_COUNT=str(len(root_content)))
+env.Depends(image, inputs + program_nodes)
+
+# build_image's own code is tracked, but not the code of the functions it calls, so rebuild the
+# image whenever this script changes
+env.Depends(image, env.File('SConscript').srcnode())
+
+Export('image')

@@ -1,0 +1,129 @@
+#pragma once
+#include <stdint.h>
+#include <stddef.h>
+
+// Minimal POSIX-like syscall wrappers backed by int 0x80.
+
+// Environment pointer: set by crt0 from the initial stack's envp.
+// Entries are "name=value" strings.
+extern char** environ;
+
+// Look up `name` in the environment. Returns a pointer to the value, or
+// NULL if not set. NULL-safe for any NULL argument.
+char* getenv(const char* name);
+
+// Write `count` bytes from `buf` to `fd`. Returns bytes written, or -1 on error.
+int write(int fd, const void* buf, size_t count);
+
+// Read up to `count` bytes from `fd` into `buf`. Returns bytes read, or 0 when
+// no data is available (non-blocking).
+int read(int fd, void* buf, size_t count);
+
+// Terminate the calling process. Does not return.
+void exit(int status) __attribute__((noreturn));
+
+// Voluntarily give up the rest of the current time slice.
+void yield(void);
+
+// Monotonic tick counter since boot (100 Hz at present).
+uint32_t get_ticks(void);
+
+// Current process id.
+int getpid(void);
+
+// Sleep for approximately `ticks` timer ticks (100 Hz).
+void sleep_ticks(uint32_t ticks);
+
+// Open `path` on the FAT filesystem. Returns a new file descriptor (>= 0) or
+// -1 on failure.
+int open(const char* path);
+
+// Close `fd`. Returns 0 on success, -1 on error.
+int close(int fd);
+
+// Duplicate `oldfd` onto `newfd` (closing newfd's previous entry first).
+// dup(fd) allocates the lowest free fd. Return the new fd, or -1.
+int dup2(int oldfd, int newfd);
+int dup(int fd);
+
+// Create a pipe: fds[0] is the read end, fds[1] the write end. 0 ok, -1 err.
+int pipe(int fds[2]);
+
+// Load and execute the program at `path` as a new ring-3 task, replacing the
+// calling task. Does not return on success; returns -1 on failure.
+int exec(const char* path);
+
+// execve(path, argv, envp): replace the calling process image. `argv` must be
+// NULL-terminated; if NULL, it defaults to {path, NULL}. `envp` may be NULL.
+// Does not return on success; returns -1 on failure.
+int execve(const char* path, char* const argv[], char* const envp[]);
+
+// spawn(path, argv, envp): load `path` as a new child process without replacing
+// the caller. `argv` may be NULL (defaults to {path, NULL}); `envp` may be
+// NULL. Returns the child PID on success, or -1 on failure.
+int spawn(const char* path, char* const argv[], char* const envp[]);
+
+// Wait for a child process. `pid` is a specific child PID, or -1 for any
+// child. If `status` is non-NULL, the child's exit status is stored there.
+// With WNOHANG, returns 0 instead of blocking when no matching child has
+// exited yet. Otherwise returns the reaped child's PID, or -1 on error.
+int waitpid(int pid, int* status, int options);
+
+// Equivalent to waitpid(-1, status, 0).
+int wait(int* status);
+
+#include <syscall.h>
+// Read a directory entry. Returns 1 if entry written, 0 if end, -1 on error.
+int readdir(const char* path, unsigned int index, SyscallDirent* out);
+
+// Open with O_* flags (O_RDONLY/O_WRONLY/O_RDWR/O_CREAT/O_TRUNC/O_APPEND).
+int open_flags(const char* path, int flags);
+
+// Create/truncate a file for writing (O_WRONLY|O_CREAT|O_TRUNC).
+int creat(const char* path);
+
+// Seek: whence SEEK_SET(0)/SEEK_CUR(1)/SEEK_END(2). Returns new position or -1.
+int lseek(int fd, int offset, int whence);
+
+// Stat by path / by fd into SyscallStat {size, isDir}.
+int stat(const char* path, SyscallStat* out);
+int fstat(int fd, SyscallStat* out);
+
+// Working directory (per-process, kernel-backed).
+int getcwd(char* buf, unsigned int size);
+int chdir(const char* path);
+
+// Filesystem mutations. Return 0 on success, -1 on error.
+int unlink(const char* path);
+int mkdir(const char* path);
+int rmdir(const char* path);
+int rename(const char* oldPath, const char* newPath);
+int truncate(const char* path, unsigned int newSize);
+
+// Directory-as-fd enumeration (opendir == open_flags(path, O_RDONLY)).
+int opendir(const char* path);
+
+// Sequential readdir on an open directory fd. 1 entry, 0 end, -1 error.
+// lseek(fd, 0, SEEK_SET) restarts enumeration.
+int readdir_fd(int fd, SyscallDirent* out);
+
+// Get physical memory info (frames). frameSize is 4096.
+int meminfo(unsigned int* totalFrames, unsigned int* freeFrames);
+
+int getppid(void);
+// Send signal `sig` to `pid` (sig==0: existence check). Returns 0/-1.
+int kill(int pid, int sig);
+int ps(SyscallProcInfo* out, int max);
+
+// Non-blocking single read attempt: bytes read, -11 if it would block, -1 err.
+int read_raw(int fd, void* buf, size_t count);
+
+// Non-blocking single write attempt: bytes written, -11 if it would block, -1 err.
+int write_raw(int fd, const void* buf, size_t count);
+
+// Poll mouse state: returns 1 and fills *out if movement/wheel/button state
+// changed since the last poll, else 0 (-1 on error).
+int mouse_read(SyscallMouseEvent* out);
+
+// Minimal ioctl (TCGETS/TCSETS on fd 0; see termios.h).
+int ioctl(int fd, unsigned long request, void* arg);

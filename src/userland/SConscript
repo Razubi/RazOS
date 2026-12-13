@@ -1,0 +1,62 @@
+import os
+
+from SCons.Environment import Environment
+
+
+Import('TARGET_ENVIRONMENT')
+TARGET_ENVIRONMENT: Environment
+
+env = TARGET_ENVIRONMENT.Clone()
+env.Append(
+    CPPPATH = [ env.Dir('include').srcnode().abspath, env['PROJECTDIR'].Dir('src/libs').srcnode().abspath ],
+    LINKFLAGS = [
+        '-Wl,-T', env.File('user.ld').srcnode().path,
+        '-nostdlib',
+    ],
+)
+
+# --- libuser: syscall wrappers + libc-free stdio, shared by all programs ---
+libuser_sources = [
+    env.File('libuser/syscalls.c').srcnode().path,
+    env.File('libuser/stdio.c').srcnode().path,
+    env.File('libuser/string.c').srcnode().path,
+    env.File('libuser/malloc.c').srcnode().path,
+    env.File('libuser/time.c').srcnode().path,
+    env.File('libuser/signal.c').srcnode().path,
+]
+libuser_objects = env.Object([os.path.relpath(s, env.Dir('.').srcnode().path) for s in libuser_sources])
+libuser = env.StaticLibrary('libuser', libuser_objects)
+env.Default(libuser)
+
+# crt0 provides _start; it is linked first so it lands at the load address.
+crt0 = env.Object(os.path.relpath(env.File('libuser/crt0.c').srcnode().path,
+                                  env.Dir('.').srcnode().path))
+
+# --- programs: each is a small ELF linked at 0x40000000 ---
+# gui is listed first so it's the one embedded and run by the kernel;
+# it spawns the shell (/bin/shell.elf) inside its terminal window.
+program_names = ['gui', 'shell', 'hello', 'mico', 'ls', 'cat', 'echo',
+                 'cp', 'head', 'tail', 'grep', 'hexdump', 'date', 'sleep']
+program_nodes = []
+
+flat_binaries = []
+
+for name in program_names:
+    prog_env = env.Clone()
+    source = prog_env.File(f'{name}/{name}.c').srcnode().path
+    obj = prog_env.Object(os.path.relpath(source, prog_env.Dir('.').srcnode().path))
+    elf = prog_env.Program(name + '.elf', [crt0, obj, libuser])[0]
+    prog_env.Default(elf)
+    program_nodes.append(elf)
+
+    # Flat image of the loadable segments. The ELF links at 0x40000000, so
+    # the kernel can copy this blob to that address and jump to its first byte.
+    flat = prog_env.Command(name + '.bin', elf,
+                            '$OBJCOPY -O binary $SOURCE $TARGET')[0]
+    prog_env.Default(flat)
+    flat_binaries.append(flat)
+
+# Publish the program paths to the image and kernel SConscripts via the shared
+# target environment (a space-separated string survives SCons variable handling).
+TARGET_ENVIRONMENT['USER_PROGRAM_PATHS'] = ' '.join(n.abspath for n in program_nodes)
+TARGET_ENVIRONMENT['USER_FLAT_BINARIES'] = ' '.join(n.abspath for n in flat_binaries)

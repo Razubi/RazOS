@@ -1,0 +1,12 @@
+src/kernel/userland/blob.asm
+__pycache__/
+*.pyc
+
+# Build outputs / local temp
+build/
+.sconsign.dblite
+.wsltmp/
+.vscode/
+*.img
+*.log
+LOG=

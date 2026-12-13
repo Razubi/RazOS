@@ -1,0 +1,36 @@
+#pragma once
+#include <stdint.h>
+#include <stddef.h>
+#include <arch/i686/isr.h>
+
+// PS/2 keyboard driver. Uses IRQ1 (vector 0x21) and a small ring buffer so
+// that keystrokes can be consumed by the VFS as fd 0 (stdin).
+
+#define KEYBOARD_BUFFER_SIZE    1024
+
+// Initialize the driver: flush the controller, register the IRQ1 handler and
+// unmask the line on the PIC. Safe to call more than once (no-op afterwards).
+void keyboard_initialize(void);
+
+// IRQ1 handler. Do not call directly; registered with i686_IRQ_RegisterHandler.
+void keyboard_irq_handler(Registers* regs);
+
+// Read up to `size` decoded ASCII bytes into `data`. Returns the number of
+// bytes actually read (0 when no input is pending).
+size_t keyboard_read(uint8_t* data, size_t size);
+
+// Number of bytes currently available in the input buffer.
+size_t keyboard_available(void);
+
+// Drop all buffered keystrokes.
+void keyboard_flush(void);
+
+// Enqueue a raw byte into the stdin ring (used by the mouse driver to
+// deliver wheel sentinels 0x8A (up) / 0x8B (down) to text-mode readers).
+void keyboard_enqueue_byte(uint8_t byte);
+
+// Minimal console termios (SYS_IOCTL TCGETS/TCSETS on fd 0).
+// Flags: ICANON=1 (line-buffered input), ECHO=2, ISIG=4 (Ctrl+C -> SIGINT
+// instead of a 0x03 byte). Defaults are all clear (raw byte delivery).
+uint32_t keyboard_termios_flags(void);
+void keyboard_set_termios_flags(uint32_t flags);
