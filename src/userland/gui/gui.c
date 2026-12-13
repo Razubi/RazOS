@@ -43,13 +43,13 @@ static int g_ScrollBack = 0; // lines scrolled up from the bottom
 //   dirty_terminal: shell output fed the terminal model (term_feed)
 //   dirty_scroll:   viewport offset actually changed (wheel/drag/PgUp/PgDn,
 //                   guarded by a before/after comparison at each site)
-//   dirty_pointer:  mouse cell moved (nothing else is recomposed)
+//   (mouse position is tracked for hit-testing only; there is no pointer
+//    highlight/overlay in text mode)
 //   dirty_chrome:   window frame/title/close button (forces dependents)
 //   dirty_status:   status line text (shell starting/dead/running)
 typedef struct {
     int dirty_terminal;
     int dirty_scroll;
-    int dirty_pointer;
     int dirty_chrome;
     int dirty_status;
 } DamageFlags;
@@ -65,7 +65,6 @@ static void damage_all(void)
 {
     g_Damage.dirty_terminal = 1;
     g_Damage.dirty_scroll = 1;
-    g_Damage.dirty_pointer = 1;
     g_Damage.dirty_chrome = 1;
     g_Damage.dirty_status = 1;
 }
@@ -73,8 +72,7 @@ static void damage_all(void)
 static int damage_any(void)
 {
     return g_Damage.dirty_terminal || g_Damage.dirty_scroll ||
-           g_Damage.dirty_pointer || g_Damage.dirty_chrome ||
-           g_Damage.dirty_status;
+           g_Damage.dirty_chrome || g_Damage.dirty_status;
 }
 
 static int g_MouseX = 40;
@@ -442,7 +440,7 @@ static void frame_fill(ScreenCell frame[25][80], int row, int col, int count, ch
 
 static void frame_puts(ScreenCell frame[25][80], int row, int col, const char* s, unsigned char attr)
 {
-    for (int i = 0; s[i] && col + i < 80; i++)
+    for (int i = 0; s[i] && col + i < TERM_W; i++)
         frame_put(frame, row, col + i, s[i], attr);
 }
 
@@ -454,13 +452,6 @@ static void frame_puts(ScreenCell frame[25][80], int row, int col, const char* s
 static int g_FrameValid = 0;
 static int g_PresentUnavailable = 0; // latched once present_frame() returns -1
 static SyscallFrame g_SysFrame;
-
-// Under-pointer cell (pre-inversion), so the pointer overlay is never
-// destructive: moving recomposes the restored cell before drawing anew.
-static ScreenCell g_PointerUnder;
-static int g_PointerFrameX = -1;
-static int g_PointerFrameY = -1;
-static int g_PointerValid = 0;
 
 static void compose_chrome(ScreenCell frame[25][80])
 {
@@ -553,34 +544,6 @@ static void compose_status(ScreenCell frame[25][80])
         frame_put(frame, STATUS_Y, WIN_X0 + 2 + i, msg[i], 0x07);
 }
 
-static void remove_pointer_overlay(ScreenCell frame[25][80])
-{
-    if (g_PointerValid && g_PointerFrameY >= 0 && g_PointerFrameY < 25 &&
-        g_PointerFrameX >= 0 && g_PointerFrameX < 80)
-        frame[g_PointerFrameY][g_PointerFrameX] = g_PointerUnder;
-    g_PointerValid = 0;
-    g_PointerFrameX = -1;
-    g_PointerFrameY = -1;
-}
-
-// Mouse pointer overlay: attribute-invert only, never destructive to the
-// character underneath (the pre-inversion cell is saved and restored).
-static void compose_pointer(ScreenCell frame[25][80])
-{
-    remove_pointer_overlay(frame);
-    if (g_MouseY >= 0 && g_MouseY < 25 && g_MouseX >= 0 && g_MouseX < 80)
-    {
-        ScreenCell* pc = &frame[g_MouseY][g_MouseX];
-        g_PointerUnder = *pc;
-        // Swap fg/bg nibbles (inversion) but mask to 3 bits so the blink
-        // bit (bit 7) is never set by inverting a bright-fg cell.
-        pc->attr = (unsigned char)(((pc->attr & 0x07) << 4) | ((pc->attr >> 4) & 0x07));
-        g_PointerFrameX = g_MouseX;
-        g_PointerFrameY = g_MouseY;
-        g_PointerValid = 1;
-    }
-}
-
 // Fallback when SYS_PRESENT_FRAME is unavailable (present_frame() == -1,
 // e.g. a kernel built before the syscall landed): the previous batched
 // ANSI differential emit against g_Shadow, one write per frame.
@@ -646,13 +609,6 @@ static void draw(void)
     if (viewTop < 0)
         viewTop = 0;
 
-    // Base regions under the pointer must be recomposed from a clean cell,
-    // so lift the overlay first and redraw it last.
-    int baseDamage = g_Damage.dirty_chrome || g_Damage.dirty_terminal ||
-                     g_Damage.dirty_scroll || g_Damage.dirty_status;
-    if (baseDamage)
-        remove_pointer_overlay(g_Frame);
-
     if (g_Damage.dirty_chrome)
     {
         compose_chrome(g_Frame);
@@ -661,7 +617,6 @@ static void draw(void)
         g_Damage.dirty_terminal = 1;
         g_Damage.dirty_scroll = 1;
         g_Damage.dirty_status = 1;
-        baseDamage = 1;
     }
     if (g_Damage.dirty_terminal || g_Damage.dirty_scroll)
     {
@@ -672,9 +627,6 @@ static void draw(void)
     }
     if (g_Damage.dirty_status)
         compose_status(g_Frame);
-
-    if (baseDamage || g_Damage.dirty_pointer)
-        compose_pointer(g_Frame);
 
     // Text cursor: logical cell when the cursor row is in the viewport.
     int curScreenRow = VIEW_TOP + (g_CurRow - viewTop);
@@ -945,8 +897,7 @@ int main(int argc, char** argv, char** envp)
             {
                 g_MouseX = newX;
                 g_MouseY = newY;
-                mouseMoved = 1;
-                g_Damage.dirty_pointer = 1; // mouse-only move: pointer damage only
+                mouseMoved = 1; // tracked for hit-testing; no visual pointer in text mode
             }
 
             if (ev.wheel != 0)

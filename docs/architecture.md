@@ -110,3 +110,5 @@ The codebase also contains in-progress VFS refactor work (pipes/per-process FD t
 - GUI structure: decomposed into terminal/chrome/scrollbar/status/pointer composition with damage-scoped redraws; the pointer is a non-destructive overlay composed at present time.
 
 Details, invariants, API summary, and verification checklist: `docs/update-a-0-1.md`.
+
+Follow-up within A-0.1: the text GUI pointer highlight was removed entirely (position is tracked for hit-testing only), a VBE framebuffer driver was added (`SYS_FB_INFO`/`SYS_FB_ENABLE`/`SYS_FB_BLIT`, modes 1024x768x32 and 1280x720x32, LFB mapped supervisor-only; the enabling task owns pointer events while graphics mode is set, and mode -1 restores text), and a minimal USB stack was added (PCI scan + UHCI root-hub bring-up and control-transfer enumeration; HID polling not yet implemented).

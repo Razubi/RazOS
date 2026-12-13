@@ -12,6 +12,7 @@
 #include <drivers/keyboard.h>
 #include <drivers/mouse.h>
 #include <drivers/mouse.h>
+#include <drivers/framebuffer.h>
 #include <arch/i686/vga_text.h>
 
 uint32_t keyboard_termios_flags(void);
@@ -338,6 +339,9 @@ void __attribute__((cdecl)) i686_Syscall_Handler(Registers* regs)
                 // until then wheel sentinels merely reach the keyboard ring
                 // (which the GUI swallows while it is alive).
                 VGA_SetFrameOwnerActive(0);
+                // Exiting graphics owner: restore the text console.
+                if (Scheduler_GetCurrentTaskIndex() == fb_owner())
+                    (void)fb_enable(-1);
                 Scheduler_ExitWithStatus((int)arg1);
                 break;
             }
@@ -905,6 +909,8 @@ void __attribute__((cdecl)) i686_Syscall_Handler(Registers* regs)
             SyscallMouseEvent* out = (SyscallMouseEvent*)(uintptr_t)arg1;
             if (out == NULL || !user_probe_write(out, sizeof(*out)))
                 regs->eax = (uint32_t)-1;
+            else if (fb_is_mode_set() && Scheduler_GetCurrentTaskIndex() != fb_owner())
+                regs->eax = 0; // graphics-mode owner consumes pointer events
             else
                 regs->eax = (uint32_t)mouse_poll(out);
             break;
@@ -931,6 +937,63 @@ void __attribute__((cdecl)) i686_Syscall_Handler(Registers* regs)
                 regs->eax = (uint32_t)-1;
             else
                 regs->eax = (uint32_t)VFS_MarkTerminalSession(k.master_write_fd, k.master_read_fd, k.cols, k.rows);
+            break;
+        }
+
+        case SYS_FB_INFO:
+        {
+            SyscallFbInfo kinfo;
+            if (fb_info(&kinfo) != 0 ||
+                copy_to_user((void*)(uintptr_t)arg1, &kinfo, sizeof(kinfo)) != 0)
+                regs->eax = (uint32_t)-1;
+            else
+                regs->eax = 0;
+            break;
+        }
+
+        case SYS_FB_ENABLE:
+            // arg1 = mode (0 = 1024x768x32, -1 = disable/restore text). Returns 0/-1.
+            {
+                int rc = fb_enable((int)arg1);
+                if (rc == 0 && (int)arg1 != -1)
+                    fb_set_owner(Scheduler_GetCurrentTaskIndex());
+                regs->eax = (uint32_t)rc;
+            }
+            break;
+
+        case SYS_FB_BLIT:
+        {
+            // Copy pixels into a static kernel row-chunk buffer (blits can be
+            // screen-sized; the kernel stack is not) and blit row by row.
+            // Safe like SYS_PRESENT_FRAME: preemption deferred, single CPU.
+            static uint32_t krow[256];
+            SyscallFbBlit kb;
+            if (copy_from_user(&kb, (const void*)(uintptr_t)arg1, sizeof(kb)) != 0)
+            { regs->eax = (uint32_t)-1; break; }
+            if (kb.w <= 0 || kb.h <= 0 || kb.w > 4096 || kb.h > 4096 || kb.pixels == NULL)
+            { regs->eax = (uint32_t)-1; break; }
+            uint32_t pixelsBytes = (uint32_t)kb.w * (uint32_t)kb.h * 4u;
+            if (!user_range_ok(kb.pixels, pixelsBytes))
+            { regs->eax = (uint32_t)-1; break; }
+
+            int rc = 0;
+            for (int row = 0; row < kb.h && rc == 0; row++)
+            {
+                for (int off = 0; off < kb.w; off += (int)(sizeof(krow) / sizeof(krow[0])))
+                {
+                    int chunkW = kb.w - off;
+                    int maxChunk = (int)(sizeof(krow) / sizeof(krow[0]));
+                    if (chunkW > maxChunk) chunkW = maxChunk;
+                    const uint32_t* usrc = kb.pixels + (uint32_t)row * (uint32_t)kb.w + (uint32_t)off;
+                    if (copy_from_user(krow, usrc, (uint32_t)chunkW * 4u) != 0 ||
+                        fb_blit(kb.x + off, kb.y + row, chunkW, 1, krow) != 0)
+                    {
+                        rc = -1;
+                        break;
+                    }
+                }
+            }
+            regs->eax = (uint32_t)rc;
             break;
         }
 

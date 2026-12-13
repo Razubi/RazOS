@@ -123,6 +123,25 @@ int terminal_session(int master_write_fd, int master_read_fd, unsigned short col
     return syscall1(SYS_TERMINAL_SESSION, (int)(uintptr_t)&req);
 }
 
+int fb_info(SyscallFbInfo* out)
+{
+    if (!out)
+        return -1;
+    return syscall1(SYS_FB_INFO, (int)(uintptr_t)out);
+}
+
+int fb_enable(int mode)
+{
+    return syscall1(SYS_FB_ENABLE, mode);
+}
+
+int fb_blit(const SyscallFbBlit* blit)
+{
+    if (!blit)
+        return -1;
+    return syscall1(SYS_FB_BLIT, (int)(uintptr_t)blit);
+}
+
 void yield(void)
 {
     (void)syscall1(SYS_YIELD, 0);

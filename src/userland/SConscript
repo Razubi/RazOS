@@ -36,7 +36,8 @@ crt0 = env.Object(os.path.relpath(env.File('libuser/crt0.c').srcnode().path,
 # gui is listed first so it's the one embedded and run by the kernel;
 # it spawns the shell (/bin/shell.elf) inside its terminal window.
 program_names = ['gui', 'shell', 'hello', 'mico', 'ls', 'cat', 'echo',
-                 'cp', 'head', 'tail', 'grep', 'hexdump', 'date', 'sleep']
+                 'cp', 'head', 'tail', 'grep', 'hexdump', 'date', 'sleep',
+                 'fbtest']
 program_nodes = []
 
 flat_binaries = []

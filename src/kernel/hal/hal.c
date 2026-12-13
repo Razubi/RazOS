@@ -7,6 +7,7 @@
 #include <arch/i686/timer.h>
 #include <drivers/keyboard.h>
 #include <drivers/mouse.h>
+#include <drivers/usb.h>
 #include <arch/i686/serial.h>
 
 void HAL_Initialize()
@@ -23,5 +24,6 @@ void HAL_Initialize()
     // be up before either driver registers its handler.
     keyboard_initialize();
     mouse_initialize();
+    usb_initialize(); // after PS/2 so keyboard/mouse keep working if USB stalls
     serial_initialize();
 }

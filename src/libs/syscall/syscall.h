@@ -1,4 +1,5 @@
 #pragma once
+#include <stdint.h>
 
 // RazOS i386 int 0x80 syscall ABI (shared by kernel and userland).
 // Registers: eax = syscall number, ebx/ecx/edx/esi/edi/ebp = args 1..6.
@@ -42,6 +43,9 @@
 #define SYS_MOUSE       35
 #define SYS_PRESENT_FRAME 36
 #define SYS_TERMINAL_SESSION 37
+#define SYS_FB_INFO     38
+#define SYS_FB_ENABLE   39
+#define SYS_FB_BLIT     40
 
 // Mouse event snapshot (SYS_MOUSE). x/y are text-cell coordinates (80x25).
 typedef struct {
@@ -74,6 +78,29 @@ typedef struct {
     unsigned short cols;
     unsigned short rows;
 } SyscallTerminalSession;
+
+// Framebuffer info for SYS_FB_INFO (arg1 = SyscallFbInfo*). fb_active=1 when
+// a Bochs/QEMU VBE display + linear framebuffer were probed; mode_set=1 after
+// SYS_FB_ENABLE programmed the graphics mode. width/height/pitch(px)/bpp
+// describe the mode SYS_FB_ENABLE will set (1024x768x32).
+typedef struct {
+    int width;
+    int height;
+    int pitch;      // row stride in pixels
+    int bpp;
+    int fb_active;
+    int mode_set;
+} SyscallFbInfo;
+
+// Pixel blit for SYS_FB_BLIT (arg1 = SyscallFbBlit*). pixels points to w*h
+// user pixels, row-major, each 0x00RRGGBB. x/y may be negative (clipped).
+typedef struct {
+    int x;
+    int y;
+    int w;
+    int h;
+    const uint32_t* pixels;
+} SyscallFbBlit;
 
 // Window size for TIOCGWINSZ/TIOCSWINSZ ioctls on terminal-session fds.
 #define TIOCGWINSZ 0x5413

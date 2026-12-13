@@ -135,5 +135,12 @@ int present_frame(const SyscallFrame* frame);
 // cols/rows are the terminal size (0 = kernel default 61x16). 0 ok, -1 error.
 int terminal_session(int master_write_fd, int master_read_fd, unsigned short cols, unsigned short rows);
 
+// Framebuffer (SYS_FB_INFO/ENABLE/BLIT; structs in syscall.h). fb_info fills
+// mode/geometry (fb_active=0 until enabled), fb_enable(mode) sets the video
+// mode (0 = default), fb_blit copies a w*h block of 0x00RRGGBB pixels.
+int fb_info(SyscallFbInfo* out);
+int fb_enable(int mode);
+int fb_blit(const SyscallFbBlit* blit);
+
 // Minimal ioctl (TCGETS/TCSETS on fd 0; see termios.h).
 int ioctl(int fd, unsigned long request, void* arg);
