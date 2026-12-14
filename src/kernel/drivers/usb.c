@@ -299,12 +299,15 @@ static void restore_schedule(void)
 
 // ---------------------------------------------------------------------------
 // HID report decode.
+static int g_HidFromIrq = 0; // 1 while servicing from IRQ11 (defer logging)
+
 static void hid_decode_keyboard(hid_state_t* h, uint16_t len)
 {
     uint8_t cur[6] = {0, 0, 0, 0, 0, 0};
     for (uint32_t i = 0; i < 6 && 2u + i < len; i++)
         cur[i] = h->buf[2 + i];
     int shift = (h->buf[0] & 0x22u) != 0; // left shift bit1 | right shift bit5
+    int ctrl = (h->buf[0] & 0x11u) != 0;  // left ctrl bit0 | right ctrl bit4
     for (int i = 0; i < 6; i++)
     {
         uint8_t code = cur[i];
@@ -317,7 +320,9 @@ static void hid_decode_keyboard(hid_state_t* h, uint16_t len)
         if (wasPressed)
             continue;
         uint8_t out = 0;
-        if (code >= 4 && code <= 29) // a..z
+        if (ctrl && code >= 4 && code <= 29) // Ctrl+letter -> control code 1..26
+            out = (uint8_t)(code - 3);
+        else if (code >= 4 && code <= 29) // a..z
             out = (uint8_t)((shift ? 'A' : 'a') + (code - 4));
         else if (code >= 30 && code <= 39) // 1..9,0
         {
@@ -360,7 +365,7 @@ static void hid_decode(hid_state_t* h)
         return;
     {
         static int s_reportLogs = 0;
-        if (s_reportLogs < 10)
+        if (!g_HidFromIrq && s_reportLogs < 10)
         {
             s_reportLogs++;
             log_info(MODULE, "hid report proto=%u len=%u bytes=%x %x %x %x",
@@ -399,11 +404,19 @@ static void hid_submit(hid_state_t* h)
 
 // Service completed HID IN TDs (bounded: at most HID_MAX_INTERFACES).
 // Called from the IRQ11 handler and from usb_poll_hid() (cooperative poll).
-static void hid_service_completed(void)
+static void hid_service_completed(int fromIrq)
 {
+    // Claim the guard atomically w.r.t. IRQ11 vs SYS_YIELD poll callers:
+    // a plain test/set races (both contexts could service the same TDs).
+    i686_DisableInterrupts();
     if (g_Polling)
+    {
+        i686_EnableInterrupts();
         return;
+    }
     g_Polling = 1;
+    g_HidFromIrq = fromIrq;
+    i686_EnableInterrupts();
     for (int i = 0; i < g_HidCount; i++)
     {
         hid_state_t* h = &g_Hid[i];
@@ -414,7 +427,7 @@ static void hid_service_completed(void)
         h->outstanding = 0;
         if (h->td.status & TD_ERROR_BITS)
         {
-            if (h->errCount < 3)
+            if (!fromIrq && h->errCount < 3)
                 log_warn(MODULE, "hid dev=%u ep=0x%x TD error status=0x%x (count %u)",
                          h->devAddr, h->ep, h->td.status, h->errCount);
             h->errCount++;
@@ -432,7 +445,7 @@ void usb_poll_hid(void)
 {
     if (!g_Initialized || g_IoBase == 0)
         return;
-    hid_service_completed();
+    hid_service_completed(0);
 }
 
 static void usb_irq_handler(Registers* regs)
@@ -445,7 +458,7 @@ static void usb_irq_handler(Registers* regs)
         return;
     wr16(UHCI_USBSTS, sts); // write-1-to-clear all reported bits
     if (sts & (USBSTS_USBINT | USBSTS_HPE | USBSTS_ERR))
-        hid_service_completed();
+        hid_service_completed(1);
 }
 
 // ---------------------------------------------------------------------------
@@ -483,6 +496,14 @@ static int uhci_bulk_transfer(uint8_t devAddr, uint8_t ep, int isIn,
         done = (uint16_t)(done + chunk);
         toggle ^= 1;
         ntd++;
+    }
+    if (done < len)
+    {
+        // TD pool exhausted before covering the buffer: report failure
+        // instead of silently truncating (callers must not trust short data).
+        log_warn(MODULE, "bulk transfer dev=%u ep=0x%x truncated %u/%u bytes",
+                 devAddr, ep, done, len);
+        return 0;
     }
     if (len == 0)
     {

@@ -37,7 +37,7 @@ crt0 = env.Object(os.path.relpath(env.File('libuser/crt0.c').srcnode().path,
 # it spawns the shell (/bin/shell.elf) inside its terminal window.
 program_names = ['gui', 'shell', 'hello', 'mico', 'ls', 'cat', 'echo',
                  'cp', 'head', 'tail', 'grep', 'hexdump', 'date', 'sleep',
-                 'fbtest', 'ptytest']
+                 'fbtest', 'ptytest', 'arakio']
 program_nodes = []
 
 flat_binaries = []

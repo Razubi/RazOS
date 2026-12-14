@@ -183,6 +183,21 @@ static void vga_ansi_final(char fin)
                         VGA_putcolor(x, y, g_CurColor);
                     }
             }
+            else if (p0 == 1)
+            {
+                // Erase from screen start through the cursor (inclusive).
+                for (unsigned y = 0; y < g_ScreenY; y++)
+                    for (unsigned x = 0; x < SCREEN_WIDTH; x++)
+                    {
+                        VGA_putchr(x, y, ' ');
+                        VGA_putcolor(x, y, g_CurColor);
+                    }
+                for (unsigned x = 0; x <= g_ScreenX; x++)
+                {
+                    VGA_putchr(x, g_ScreenY, ' ');
+                    VGA_putcolor(x, g_ScreenY, g_CurColor);
+                }
+            }
             else
             {
                 for (unsigned x = g_ScreenX; x < SCREEN_WIDTH; x++)
@@ -199,10 +214,29 @@ static void vga_ansi_final(char fin)
             }
             break;
         case 'K':
-            for (unsigned x = g_ScreenX; x < SCREEN_WIDTH; x++)
+            if (p0 == 1)
             {
-                VGA_putchr(x, g_ScreenY, ' ');
-                VGA_putcolor(x, g_ScreenY, g_CurColor);
+                for (unsigned x = 0; x <= g_ScreenX; x++)
+                {
+                    VGA_putchr(x, g_ScreenY, ' ');
+                    VGA_putcolor(x, g_ScreenY, g_CurColor);
+                }
+            }
+            else if (p0 == 2)
+            {
+                for (unsigned x = 0; x < SCREEN_WIDTH; x++)
+                {
+                    VGA_putchr(x, g_ScreenY, ' ');
+                    VGA_putcolor(x, g_ScreenY, g_CurColor);
+                }
+            }
+            else
+            {
+                for (unsigned x = g_ScreenX; x < SCREEN_WIDTH; x++)
+                {
+                    VGA_putchr(x, g_ScreenY, ' ');
+                    VGA_putcolor(x, g_ScreenY, g_CurColor);
+                }
             }
             break;
         case 'm':

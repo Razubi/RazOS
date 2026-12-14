@@ -363,18 +363,22 @@ void fb_fill_rect(int x, int y, int w, int h, uint32_t color)
     if (!g_ModeSet || g_Fb == NULL || w <= 0 || h <= 0)
         return;
 
-    int x0 = x < 0 ? 0 : x;
-    int y0 = y < 0 ? 0 : y;
-    int x1 = x + w > g_FbW ? g_FbW : x + w;
-    int y1 = y + h > g_FbH ? g_FbH : y + h;
+    int64_t x0 = x;
+    int64_t y0 = y;
+    int64_t x1 = (int64_t)x + w;
+    int64_t y1 = (int64_t)y + h;
+    if (x0 < 0) x0 = 0;
+    if (y0 < 0) y0 = 0;
+    if (x1 > g_FbW) x1 = g_FbW;
+    if (y1 > g_FbH) y1 = g_FbH;
     if (x1 <= x0 || y1 <= y0)
         return;
 
-    for (int row = y0; row < y1; row++)
+    for (int row = (int)y0; row < (int)y1; row++)
     {
-        volatile uint32_t* line = &g_Fb[row * g_FbW + x0];
-        for (int col = x0; col < x1; col++)
-            line[col - x0] = color;
+        volatile uint32_t* line = &g_Fb[row * g_FbW + (int)x0];
+        for (int col = (int)x0; col < (int)x1; col++)
+            line[col - (int)x0] = color;
     }
 }
 
@@ -384,19 +388,25 @@ int fb_blit(int x, int y, int w, int h, const uint32_t* pixels)
         return -1;
     fb_ensure_current_mapped();
 
-    // Clip against the screen, advancing into the source when x/y < 0.
-    int srcX = 0;
-    int srcY = 0;
-    int dstX = x;
-    int dstY = y;
-    int copyW = w;
-    int copyH = h;
-    if (dstX < 0) { srcX = -dstX; copyW += dstX; dstX = 0; }
-    if (dstY < 0) { srcY = -dstY; copyH += dstY; dstY = 0; }
-    if (copyW <= 0 || copyH <= 0)
+    // Clip against the screen in 64-bit (signed 32-bit dst+size can
+    // overflow for extreme caller-supplied coordinates), advancing into
+    // the source when x/y < 0. Narrow only after clipping.
+    int64_t srcX64 = 0, srcY64 = 0;
+    int64_t dstX64 = x, dstY64 = y;
+    int64_t copyW64 = w, copyH64 = h;
+    if (dstX64 < 0) { srcX64 = -dstX64; copyW64 += dstX64; dstX64 = 0; }
+    if (dstY64 < 0) { srcY64 = -dstY64; copyH64 += dstY64; dstY64 = 0; }
+    if (copyW64 <= 0 || copyH64 <= 0 || dstX64 >= g_FbW || dstY64 >= g_FbH)
         return 0; // fully off-screen: nothing to do, not an error
-    if (dstX + copyW > g_FbW) copyW = g_FbW - dstX;
-    if (dstY + copyH > g_FbH) copyH = g_FbH - dstY;
+    if (dstX64 + copyW64 > g_FbW) copyW64 = g_FbW - dstX64;
+    if (dstY64 + copyH64 > g_FbH) copyH64 = g_FbH - dstY64;
+
+    int srcX = (int)srcX64;
+    int srcY = (int)srcY64;
+    int dstX = (int)dstX64;
+    int dstY = (int)dstY64;
+    int copyW = (int)copyW64;
+    int copyH = (int)copyH64;
 
     for (int row = 0; row < copyH; row++)
     {
@@ -462,7 +472,7 @@ int fb_present_text(const unsigned short* cells, int cols, int rows, int scale,
 {
     if (!g_ModeSet || g_Fb == NULL || cells == NULL)
         return -1;
-    if (cols <= 0 || rows <= 0 || !g_FontLoaded)
+    if (cols <= 0 || rows <= 0 || cols > 256 || rows > 256 || !g_FontLoaded)
         return -1;
     fb_ensure_current_mapped();
     if (scale < 1)
@@ -470,9 +480,10 @@ int fb_present_text(const unsigned short* cells, int cols, int rows, int scale,
     if (scale > 8)
         scale = 8;
 
-    int total = cols * rows;
-    if (total > (int)(sizeof(g_TextShadow) / sizeof(g_TextShadow[0])))
+    if ((int64_t)cols * (int64_t)rows >
+        (int64_t)(sizeof(g_TextShadow) / sizeof(g_TextShadow[0])))
         return -1;
+    int total = cols * rows; // bounded above, cannot overflow
 
     int full = !g_TextShadowValid || g_TextShadowCols != cols ||
                g_TextShadowRows != rows || g_TextShadowScale != scale;

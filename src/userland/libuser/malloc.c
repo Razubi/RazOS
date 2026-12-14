@@ -93,6 +93,13 @@ void* malloc(size_t size)
 {
     if (size == 0)
         size = 1;
+    // Reject requests whose aligned size would wrap 32-bit arithmetic
+    // (need/chunk computations below are uint32_t).
+    if (size > (size_t)0x40000000u)
+    {
+        errno = ENOMEM;
+        return (void*)0;
+    }
     arena_init();
 
     uint32_t need = HDR_SIZE + align_up((uint32_t)size, BLOCK_ALIGN);
@@ -206,14 +213,27 @@ void free(void* ptr)
 static void region_truncate(unsigned char* newEnd)
 {
     unsigned char* p = g_RegionStart;
+    unsigned char* prev = (unsigned char*)0;
     while (p + HDR_SIZE <= newEnd)
     {
         BlockHdr* b = block_at(p);
         if (b->totalSize < HDR_SIZE || p + b->totalSize > newEnd)
         {
-            b->totalSize = (uint32_t)(newEnd - p);
+            if ((uint32_t)(newEnd - p) < HDR_SIZE + BLOCK_ALIGN && prev != (unsigned char*)0)
+            {
+                // Remainder too small for a header: absorb it into the
+                // previous block so the walk still reaches the region end
+                // (and blocks appended by later growth stay reachable).
+                BlockHdr* pb = block_at(prev);
+                pb->totalSize = (uint32_t)(newEnd - prev);
+            }
+            else
+            {
+                b->totalSize = (uint32_t)(newEnd - p);
+            }
             break;
         }
+        prev = p;
         p += b->totalSize;
     }
 }
@@ -228,13 +248,14 @@ void* sbrk(intptr_t increment)
     }
     if (increment == 0)
         return (void*)cur;
-    int64_t want = (int64_t)cur + (int64_t)increment;
-    if (want < 0)
+    int64_t want64 = (int64_t)cur + (int64_t)increment;
+    if (want64 < 0 || want64 > (int64_t)UINT32_MAX)
     {
         errno = ENOMEM;
         return (void*)0;
     }
-    if ((uint64_t)want < (uint64_t)g_RegionEnd)
+    uintptr_t want = (uintptr_t)want64;
+    if (want < (uintptr_t)g_RegionEnd)
     {
         // Shrinking the break below g_RegionEnd is only partially
         // supported: the kernel brk is moved down and g_RegionEnd is
@@ -246,7 +267,12 @@ void* sbrk(intptr_t increment)
             errno = ENOMEM;
             return (void*)0;
         }
-        g_RegionEnd = (unsigned char*)want;
+        // The kernel rounds the break up to a page boundary; adopt its
+        // actual top so libuser bounds match mapped memory exactly.
+        {
+            uint32_t actual = sys_brk(0);
+            g_RegionEnd = (unsigned char*)(actual != (uint32_t)-1 ? actual : want);
+        }
         if (g_RegionStart != (void*)0)
             region_truncate(g_RegionEnd);
         return (void*)want;
@@ -269,8 +295,11 @@ void* realloc(void* ptr, size_t size)
         return malloc(1);
     }
     BlockHdr* b = heap_block_of(ptr);
-    if (!b)
-        return (void*)0; // not a valid heap block
+    if (!b || b->isFree)
+    {
+        errno = ENOMEM;
+        return (void*)0; // not a valid live heap block (incl. double-free use)
+    }
     uint32_t have = b->totalSize - HDR_SIZE;
     if (have >= size)
         return ptr;

@@ -146,9 +146,14 @@ static uint32_t fat_cluster_bytes(void)
     return (uint32_t)g_FatDriver->SectorsPerCluster * FAT_SECTOR_SIZE;
 }
 
+static int fat_cluster_valid(uint32_t cluster)
+{
+    return cluster >= 2 && cluster < g_FatDriver->ClusterCount + 2;
+}
+
 static uint32_t fat_cluster_to_lba(uint32_t cluster)
 {
-    if (cluster < 2)
+    if (!fat_cluster_valid(cluster))
         return 0;
     return g_FatDriver->DataSectionLba + (cluster - 2) * g_FatDriver->SectorsPerCluster;
 }
@@ -196,6 +201,8 @@ static int fat_cache_load(uint32_t sectorInFat)
     {
         return 0;
     }
+    if (sectorInFat >= g_FatDriver->SectorPerFat)
+        return -1;
     uint32_t remaining = g_FatDriver->SectorPerFat - sectorInFat;
     uint32_t count = remaining > FAT_CACHE_SIZE ? FAT_CACHE_SIZE : remaining;
     if (count == 0)
@@ -232,7 +239,8 @@ static int fat_sync_fat_sector(uint32_t sectorInFat)
         if (!fat_write_sectors(lba, 1, g_FatDriver->FatCache + off))
             return -1;
     }
-    ata_flush();
+    if (!ata_flush())
+        return -1;
     return 0;
 }
 
@@ -285,6 +293,8 @@ static uint32_t fat_get_cluster32(uint32_t cluster)
 
 static uint32_t fat_next_cluster(uint32_t cluster)
 {
+    if (!fat_cluster_valid(cluster))
+        return fat_eoc_value();
     if (g_FatDriver->FatType == 32)
         return fat_get_cluster32(cluster);
     return fat_get_cluster(cluster);
@@ -387,14 +397,14 @@ static uint32_t fat_cluster_count_in_chain(uint32_t first)
 static uint32_t fat_cluster_at(uint32_t first, uint32_t index)
 {
     uint32_t cur = first;
-    if (cur < 2)
+    if (!fat_cluster_valid(cur))
         return 0;
     for (uint32_t i = 0; i < index; i++)
     {
-        if (fat_is_eoc(cur))
+        if (fat_is_eoc(cur) || !fat_cluster_valid(cur))
             return 0;
         cur = fat_next_cluster(cur);
-        if (fat_is_eoc(cur))
+        if (fat_is_eoc(cur) || !fat_cluster_valid(cur))
             return 0;
     }
     return cur;
@@ -471,7 +481,10 @@ static int fat_ensure_clusters(uint32_t* firstCluster, uint32_t needed)
         if (c == 0)
             return -1;
         if (fat_set_cluster(tail, c) != 0)
+        {
+            fat_set_cluster(c, 0); // release the orphaned new cluster
             return -1;
+        }
         have++;
     }
     return 0;
@@ -608,6 +621,19 @@ bool fat_initialize(void)
         return false;
     }
 
+    // Geometry sanity: SPC must be a power of two, and the FAT area must
+    // fit inside the volume (all in 64-bit to avoid wrap/underflow).
+    if ((bs.SectorsPerCluster & (bs.SectorsPerCluster - 1)) != 0 ||
+        (uint64_t)g_FatDriver->SectorPerFat * g_FatDriver->FatCount >
+            (uint64_t)g_FatDriver->SectorCount)
+    {
+        log_warn(MODULE, "Invalid FAT geometry (spc=%u spf=%u fats=%u total=%u)",
+                 bs.SectorsPerCluster, g_FatDriver->SectorPerFat,
+                 g_FatDriver->FatCount, g_FatDriver->SectorCount);
+        fat_disable();
+        return false;
+    }
+
     uint32_t dataSection = g_FatDriver->FatStartLba +
         g_FatDriver->SectorPerFat * g_FatDriver->FatCount;
 
@@ -628,12 +654,24 @@ bool fat_initialize(void)
         g_FatDriver->RootDirSize = rootDirSize;
         g_FatDriver->DataSectionLba = dataSection + rootDirSectors;
         g_FatDriver->RootDirCluster = 0;
+        if (g_FatDriver->DataSectionLba - ata_partition_offset() >= g_FatDriver->SectorCount)
+        {
+            log_warn(MODULE, "FAT data section outside volume, disabling FAT");
+            fat_disable();
+            return false;
+        }
         uint32_t dataClusters =
             (g_FatDriver->SectorCount - (g_FatDriver->DataSectionLba - ata_partition_offset())) /
             g_FatDriver->SectorsPerCluster;
         g_FatDriver->FatType = dataClusters < 0xFF5 ? 12 : 16;
     }
 
+    if (g_FatDriver->DataSectionLba - ata_partition_offset() >= g_FatDriver->SectorCount)
+    {
+        log_warn(MODULE, "FAT data section outside volume, disabling FAT");
+        fat_disable();
+        return false;
+    }
     uint32_t dataSectors = g_FatDriver->SectorCount -
         (g_FatDriver->DataSectionLba - ata_partition_offset());
     g_FatDriver->ClusterCount = dataSectors / g_FatDriver->SectorsPerCluster;
@@ -665,12 +703,17 @@ bool fat_initialize(void)
         root->CurrentCluster = g_FatDriver->RootDirLba;
     }
 
-    if (!fat_read_sectors(fat_cluster_to_lba(root->CurrentCluster), 1, root->Buffer))
     {
-        log_crit(MODULE, "Failed to read root directory");
-        return false;
+        uint32_t rootLba = isFat32 ? fat_cluster_to_lba(root->CurrentCluster)
+                                   : g_FatDriver->RootDirLba;
+        if (!fat_read_sectors(rootLba, 1, root->Buffer))
+        {
+            log_crit(MODULE, "Failed to read root directory");
+            fat_disable();
+            return false;
+        }
+        root->BufferedLba = rootLba;
     }
-    root->BufferedLba = fat_cluster_to_lba(root->CurrentCluster);
 
     for (int i = 1; i < FAT_MAX_FILES; i++)
     {
@@ -814,10 +857,12 @@ static int fat_load_dir(FatDirRef dir, uint8_t** outBuf, uint32_t* outSize)
         size = g_FatDriver->RootDirSize;
         if (size == 0)
             return -1;
-        buf = (uint8_t*)kmalloc(size);
+        uint32_t sectors = (size + FAT_SECTOR_SIZE - 1) / FAT_SECTOR_SIZE;
+        // Allocate whole sectors: reading `sectors` full sectors into a
+        // `size`-byte buffer overflows when size is not 512-aligned.
+        buf = (uint8_t*)kmalloc(sectors * FAT_SECTOR_SIZE);
         if (buf == NULL)
             return -1;
-        uint32_t sectors = (size + FAT_SECTOR_SIZE - 1) / FAT_SECTOR_SIZE;
         for (uint32_t done = 0; done < sectors; done++)
         {
             if (!fat_read_sectors(g_FatDriver->RootDirLba + done, 1,
@@ -899,7 +944,8 @@ static int fat_write_dir_entry(FatDirRef dir, uint32_t byteOffset,
     fat_memcpy(sector + off, entry, sizeof(FAT_DirectoryEntry));
     if (!fat_write_sectors(lba, 1, sector))
         return -1;
-    ata_flush();
+    if (!ata_flush())
+        return -1;
     return 0;
 }
 
@@ -914,6 +960,9 @@ static int fat_dir_find_in_buf(const uint8_t* buf, uint32_t size,
         if (e->Name[0] == FAT_NAME_END)
             return -1;
         if ((uint8_t)e->Name[0] == FAT_NAME_DELETED)
+            continue;
+        // Never match LFN fragments or the volume label as a file name.
+        if (e->Attributes == FAT_ATTR_LFN || (e->Attributes & FAT_ATTR_VOLUME_ID))
             continue;
         if (fat_memcmp(shortName, e->Name, 11) == 0)
         {
@@ -1084,14 +1133,9 @@ static int fat_lookup(const char* path, FatLookup* out)
         FatDirRef sub;
         uint32_t fc = fat_entry_first_cluster(&entry);
         if (fc < 2)
-        {
-            sub = fat_root_ref();
-        }
-        else
-        {
-            sub.firstCluster = fc;
-            sub.isFat16Root = 0;
-        }
+            return -1; // corrupt subdir entry: do not silently resolve to root
+        sub.firstCluster = fc;
+        sub.isFat16Root = 0;
 
         if (depth < FAT_MAX_COMPONENTS)
             stack[depth++] = sub;
@@ -1179,12 +1223,9 @@ static int fat_prepare_create(const char* path, FatDirRef* parentOut,
     {
         uint32_t fc = fat_entry_first_cluster(&parentLookup.entry);
         if (fc < 2)
-            parent = fat_root_ref();
-        else
-        {
-            parent.firstCluster = fc;
-            parent.isFat16Root = 0;
-        }
+            return -1; // corrupt parent entry: fail rather than create in root
+        parent.firstCluster = fc;
+        parent.isFat16Root = 0;
     }
 
     fat_get_short_name(leaf, shortNameOut);
@@ -1367,6 +1408,8 @@ int fat_mkdir(const char* path)
     return 0;
 }
 
+static void fat_delete_preceding_lfn(FatDirRef parent, uint32_t entryOffset);
+
 int fat_rmdir(const char* path)
 {
     FatLookup lk;
@@ -1381,7 +1424,11 @@ int fat_rmdir(const char* path)
 
     uint8_t* buf = 0;
     uint32_t size = 0;
-    if (sub.firstCluster >= 2 && fat_load_dir(sub, &buf, &size) == 0)
+    // Fail closed: a directory we cannot inspect (invalid cluster or load
+    // failure) must not be treated as empty and deleted.
+    if (sub.firstCluster < 2 || fat_load_dir(sub, &buf, &size) != 0)
+        return -1;
+    if (1)
     {
         for (uint32_t off = 0; off + sizeof(FAT_DirectoryEntry) <= size; off += sizeof(FAT_DirectoryEntry))
         {
@@ -1400,12 +1447,37 @@ int fat_rmdir(const char* path)
         kfree(buf);
     }
 
+    fat_delete_preceding_lfn(lk.parentDir, lk.entryOffset);
     FAT_DirectoryEntry dead = lk.entry;
     dead.Name[0] = (uint8_t)FAT_NAME_DELETED;
     if (fat_write_dir_entry(lk.parentDir, lk.entryOffset, &dead) != 0)
         return -1;
     fat_free_chain(sub.firstCluster);
     return 0;
+}
+
+// Delete LFN entries immediately preceding `entryOffset` in a directory
+// (they belong to the file being removed/moved; leaving them live would
+// re-associate them with the next short entry reusing the slot).
+static void fat_delete_preceding_lfn(FatDirRef parent, uint32_t entryOffset)
+{
+    uint8_t* buf = 0;
+    uint32_t size = 0;
+    if (fat_load_dir(parent, &buf, &size) != 0)
+        return;
+    while (entryOffset >= sizeof(FAT_DirectoryEntry))
+    {
+        uint32_t prev = entryOffset - (uint32_t)sizeof(FAT_DirectoryEntry);
+        const FAT_DirectoryEntry* e = (const FAT_DirectoryEntry*)(buf + prev);
+        if (e->Attributes != FAT_ATTR_LFN)
+            break;
+        FAT_DirectoryEntry dead = *e;
+        dead.Name[0] = (uint8_t)FAT_NAME_DELETED;
+        if (fat_write_dir_entry(parent, prev, &dead) != 0)
+            break;
+        entryOffset = prev;
+    }
+    kfree(buf);
 }
 
 int fat_unlink(const char* path)
@@ -1416,6 +1488,7 @@ int fat_unlink(const char* path)
     if (lk.entry.Attributes & FAT_ATTR_DIRECTORY)
         return -1;
 
+    fat_delete_preceding_lfn(lk.parentDir, lk.entryOffset);
     FAT_DirectoryEntry dead = lk.entry;
     dead.Name[0] = (uint8_t)FAT_NAME_DELETED;
     if (fat_write_dir_entry(lk.parentDir, lk.entryOffset, &dead) != 0)
@@ -1430,6 +1503,21 @@ int fat_rename(const char* oldPath, const char* newPath)
     if (fat_lookup(oldPath, &oldLk) != 0 || !oldLk.found || oldLk.isRoot)
         return -1;
 
+    // Reject moving a directory into itself/descendant (would cycle the tree).
+    if (oldLk.entry.Attributes & FAT_ATTR_DIRECTORY)
+    {
+        size_t olen = fat_strlen(oldPath);
+        while (olen > 1 && oldPath[olen - 1] == '/')
+            olen--;
+        int inside = 1;
+        for (size_t i = 0; i < olen; i++)
+        {
+            if (oldPath[i] != newPath[i]) { inside = 0; break; }
+        }
+        if (inside && newPath[olen] == '/')
+            return -1;
+    }
+
     FatDirRef newParent;
     uint32_t slot = 0;
     char shortName[12];
@@ -1443,6 +1531,7 @@ int fat_rename(const char* oldPath, const char* newPath)
     if (fat_write_dir_entry(newParent, slot, &moved) != 0)
         return -1;
 
+    fat_delete_preceding_lfn(oldLk.parentDir, oldLk.entryOffset);
     FAT_DirectoryEntry dead = oldLk.entry;
     dead.Name[0] = (uint8_t)FAT_NAME_DELETED;
     if (fat_write_dir_entry(oldLk.parentDir, oldLk.entryOffset, &dead) != 0)
@@ -1452,6 +1541,33 @@ int fat_rename(const char* oldPath, const char* newPath)
         gone.Name[0] = (uint8_t)FAT_NAME_DELETED;
         fat_write_dir_entry(newParent, slot, &gone);
         return -1;
+    }
+
+    // Moved directory: repoint its ".." entry at the new parent.
+    if (moved.Attributes & FAT_ATTR_DIRECTORY)
+    {
+        FatDirRef dirRef;
+        dirRef.firstCluster = fat_entry_first_cluster(&moved);
+        dirRef.isFat16Root = 0;
+        uint8_t* buf = 0;
+        uint32_t size = 0;
+        if (dirRef.firstCluster >= 2 && fat_load_dir(dirRef, &buf, &size) == 0)
+        {
+            for (uint32_t off = 0; off + sizeof(FAT_DirectoryEntry) <= size; off += sizeof(FAT_DirectoryEntry))
+            {
+                FAT_DirectoryEntry* e = (FAT_DirectoryEntry*)(buf + off);
+                if (e->Name[0] == FAT_NAME_END)
+                    break;
+                if (e->Name[0] == '.' && e->Name[1] == '.' && e->Name[2] == ' ')
+                {
+                    FAT_DirectoryEntry up = *e;
+                    fat_entry_set_first_cluster(&up, newParent.isFat16Root ? 0 : newParent.firstCluster);
+                    fat_write_dir_entry(dirRef, off, &up);
+                    break;
+                }
+            }
+            kfree(buf);
+        }
     }
     return 0;
 }
@@ -1558,11 +1674,20 @@ FAT_File* fat_open_ex(const char* path, int flags)
     if (lk.isRoot)
     {
         FAT_FileData* root = &g_FatDriver->OpenedFiles[0];
-        root->Public.Position = 0;
-        root->CurrentCluster = root->FirstCluster;
-        root->CurrentSectorInCluster = 0;
-        fat_read_sectors(fat_cluster_to_lba(root->CurrentCluster), 1, root->Buffer);
-        root->BufferedLba = fat_cluster_to_lba(root->CurrentCluster);
+        if (root->RefCount == 0)
+        {
+            root->Public.Position = 0;
+            root->CurrentCluster = root->FirstCluster;
+            root->CurrentSectorInCluster = 0;
+            {
+                uint32_t rootLba = (g_FatDriver->FatType == 32)
+                                       ? fat_cluster_to_lba(root->CurrentCluster)
+                                       : g_FatDriver->RootDirLba;
+                fat_read_sectors(rootLba, 1, root->Buffer);
+                root->BufferedLba = rootLba;
+            }
+        }
+        root->RefCount++;
         return &root->Public;
     }
 
@@ -1630,24 +1755,39 @@ void fat_close(FAT_File* file)
     if (file->Handle == 0)
     {
         FAT_FileData* root = &g_FatDriver->OpenedFiles[0];
+        if (root->RefCount > 1)
+        {
+            root->RefCount--;
+            return;
+        }
+        root->RefCount = 0;
         root->Public.Position = 0;
         root->CurrentCluster = root->FirstCluster;
         root->CurrentSectorInCluster = 0;
-        fat_read_sectors(fat_cluster_to_lba(root->CurrentCluster), 1, root->Buffer);
-        root->BufferedLba = fat_cluster_to_lba(root->CurrentCluster);
+        {
+            uint32_t rootLba = (g_FatDriver->FatType == 32)
+                                   ? fat_cluster_to_lba(root->CurrentCluster)
+                                   : g_FatDriver->RootDirLba;
+            fat_read_sectors(rootLba, 1, root->Buffer);
+            root->BufferedLba = rootLba;
+        }
+        return;
     }
     else if (file->Handle < FAT_MAX_FILES)
     {
         FAT_FileData* fd = &g_FatDriver->OpenedFiles[file->Handle];
-        if (fd->RefCount > 1)
-        {
-            fd->RefCount--;
-            return;
-        }
+        // Flush metadata on every close of a writable file, not only the
+        // last dup: otherwise a path-based open after an intermediate
+        // close observes a stale Size/FirstCluster.
         if (fd->Writable && !fd->Public.IsDirectory)
         {
             fat_flush_entry(fd);
             ata_flush();
+        }
+        if (fd->RefCount > 1)
+        {
+            fd->RefCount--;
+            return;
         }
         fat_memset(fd, 0, sizeof(*fd));
         fd->BufferedLba = 0xFFFFFFFF;
@@ -1657,12 +1797,20 @@ void fat_close(FAT_File* file)
 
 void fat_retain(FAT_File* file)
 {
-    if (g_FatDriver == NULL || file == NULL || file->Handle <= 0 ||
+    if (g_FatDriver == NULL || file == NULL || file->Handle < 0 ||
         file->Handle >= FAT_MAX_FILES)
     {
         return;
     }
-    g_FatDriver->OpenedFiles[file->Handle].RefCount++;
+    FAT_FileData* fd = &g_FatDriver->OpenedFiles[file->Handle];
+    if (file->Handle == 0)
+    {
+        fd->RefCount++;
+        return;
+    }
+    if (!fd->Opened)
+        return;
+    fd->RefCount++;
 }
 
 // ---------------------------------------------------------------------------
@@ -1782,6 +1930,8 @@ uint32_t fat_write(FAT_File* file, uint32_t byteCount, const void* dataIn)
         fd->Public.Position = savedPos;
     }
 
+    if (byteCount > 0xFFFFFFFFu - fd->Public.Position)
+        return 0; // end position would wrap 32 bits
     uint32_t endByte = fd->Public.Position + byteCount;
     uint32_t neededClusters = (endByte + fat_cluster_bytes() - 1) / fat_cluster_bytes();
     if (fat_ensure_clusters(&fd->FirstCluster, neededClusters) != 0)
@@ -1831,7 +1981,7 @@ int fat_seek(FAT_File* file, int32_t offset, int whence)
         return -1;
 
     int64_t np = base + (int64_t)offset;
-    if (np < 0)
+    if (np < 0 || np > 0xFFFFFFFFLL)
         return -1;
     fd->Public.Position = (uint32_t)np;
     return (int)fd->Public.Position;

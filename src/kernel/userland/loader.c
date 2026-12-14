@@ -107,7 +107,8 @@ UserProgram userland_load_program(void)
         log_err(MODULE, "Embedded user program is not an i386 ELF");
         return result;
     }
-    if (ehdr->e_phnum == 0 || ehdr->e_phoff + ehdr->e_phnum * sizeof(Elf32_Phdr) > size)
+    if (ehdr->e_phnum == 0 || ehdr->e_phoff > size ||
+        (uint32_t)ehdr->e_phnum > (size - ehdr->e_phoff) / sizeof(Elf32_Phdr))
     {
         log_err(MODULE, "Embedded ELF has no valid program headers");
         return result;
@@ -122,21 +123,56 @@ UserProgram userland_load_program(void)
         return result;
     }
 
+    int anyLoad = 0;
+    int entryInLoad = 0;
     for (uint16_t i = 0; i < ehdr->e_phnum; i++)
     {
         const Elf32_Phdr* ph = &phdrs[i];
         if (ph->p_type != PT_LOAD || ph->p_memsz == 0)
             continue;
+        anyLoad = 1;
 
-        if (ph->p_offset + ph->p_filesz > size)
+        if (ph->p_filesz > ph->p_memsz || ph->p_offset > size ||
+            ph->p_filesz > size - ph->p_offset ||
+            (uint64_t)ph->p_vaddr + ph->p_memsz > 0xC0000000ull)
         {
             log_err(MODULE, "ELF segment %d is outside the image", i);
             paging_destroy_address_space(dir);
             return result;
         }
 
-        uint32_t segStart = ph->p_vaddr & PAGE_MASK;
-        uint32_t segEnd = (ph->p_vaddr + ph->p_memsz + PAGE_SIZE - 1) & PAGE_MASK;
+        uint64_t segEndAddr = (uint64_t)ph->p_vaddr + ph->p_memsz;
+        if (segEndAddr < ph->p_vaddr || ph->p_vaddr < 0x02000000 || segEndAddr > 0xC0000000ull)
+        {
+            log_err(MODULE, "ELF segment %d outside user range", i);
+            paging_destroy_address_space(dir);
+            return result;
+        }
+
+        uint32_t thisLo = ph->p_vaddr & PAGE_MASK;
+        uint32_t thisHi = (uint32_t)((segEndAddr + PAGE_SIZE - 1) & PAGE_MASK);
+        int bad = (thisLo < 0x44010000u && thisHi > 0x4400e000u);
+        for (uint16_t j = 0; j < i && !bad; j++)
+        {
+            const Elf32_Phdr* prev = &phdrs[j];
+            if (prev->p_type != PT_LOAD || prev->p_memsz == 0)
+                continue;
+            uint32_t plo = prev->p_vaddr & PAGE_MASK;
+            uint32_t phi = (uint32_t)((((uint64_t)prev->p_vaddr + prev->p_memsz) + PAGE_SIZE - 1) & PAGE_MASK);
+            if (thisLo < phi && plo < thisHi)
+                bad = 1;
+        }
+        if (bad)
+        {
+            log_err(MODULE, "ELF segment %d overlaps prior segment or user stack", i);
+            paging_destroy_address_space(dir);
+            return result;
+        }
+        if (ehdr->e_entry >= ph->p_vaddr && (uint64_t)ehdr->e_entry < segEndAddr)
+            entryInLoad = 1;
+
+        uint32_t segStart = thisLo;
+        uint32_t segEnd = thisHi;
 
         for (uint32_t va = segStart; va < segEnd; va += PAGE_SIZE)
         {
@@ -166,8 +202,13 @@ UserProgram userland_load_program(void)
                 return result;
             }
         }
+    }
 
-        // BSS tail is already zeroed (frames were zeroed).
+    if (!anyLoad || !entryInLoad)
+    {
+        log_err(MODULE, "Embedded ELF has no LOAD segments or entry outside loads");
+        paging_destroy_address_space(dir);
+        return result;
     }
 
     log_info(MODULE, "Loaded ELF user program: %d segments, entry 0x%x (dir 0x%x)",

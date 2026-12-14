@@ -1,10 +1,22 @@
-// gui - basic windowed desktop for RazOS.
+// gui - the RazOS desktop.
 //
-// The GUI is the default (embedded) program. It hosts the shell as a child
-// process connected by pipes: shell output is rendered into a scrollable
-// terminal viewport (mouse wheel / scrollbar drag / PgUp/PgDn scroll the
-// scrollback), and keyboard input is forwarded to the shell's stdin.
-// Click the red [X] or press Ctrl+Q to quit (the shell child is terminated).
+// A small windowing desktop drawn in an 80x22 text grid (rendered into the
+// 1280x720 framebuffer at 2x). It provides:
+//   - a menubar (top) with clickable menus for the focused window,
+//   - desktop icons that launch the three apps,
+//   - movable, overlapping windows with clickable controls (traffic lights,
+//     [X] close, title-bar dragging, taskbar buttons),
+//   - a taskbar (bottom) showing every app's state.
+//
+// Apps:
+//   Manta     file manager (drawn by this process)
+//   Mico      text editor, spawned as a child on its own terminal session
+//   Terminal  the shell, hosted as a child over pipes
+// Each terminal app owns its own terminal state (Term), so both can be open
+// and visible at the same time.
+//
+// Design language blends macOS (menubar, traffic lights), Windows 11 (window
+// controls, taskbar) and Parrot OS (dark theme, green accent).
 
 #include <stdio.h>
 #include <unistd.h>
@@ -12,351 +24,295 @@
 #include <string.h>
 #include <signal.h>
 
-// Layout: an 80x22 text grid presented at 2x (16x32 px per cell) on the
-// 1280x720 framebuffer. Design blends macOS (top menubar, traffic lights,
-// dock), Windows 11 (centered title, right-side close, taskbar) and
-// Parrot OS (dark hacker theme, green accent).
-#define WIN_X0 0
-#define WIN_X1 79
-#define WIN_TOP 1
-#define WIN_BOT 20
-#define VIEW_TOP 2
-#define VIEW_BOT 18
-#define VIEW_ROWS (VIEW_BOT - VIEW_TOP + 1)
-#define STATUS_Y 19
-#define SB_X 76
-#define CLOSE_X0 76
-#define CLOSE_X1 78
-#define TERM_W (SB_X - 1 - (WIN_X0 + 2) + 1)
-#define TERM_MAX_LINES 200
-#define SCREEN_ROWS 22
+// ---------------------------------------------------------------------------
+// Layout
+// ---------------------------------------------------------------------------
+#define SCREEN_W     80
+#define SCREEN_ROWS  22      // rows presented at 1280x720 (2x scale)
+#define MENUBAR_Y    0
+#define DESK_TOP     1
+#define DESK_BOT     20
+#define TASKBAR_Y    21
 
+// Terminal windows: TERM_W text columns + 1 scrollbar column, inside borders.
+#define TERM_W        56
+#define TERM_VIEW     12     // default viewport rows
+#define TERM_WIN_W    (TERM_W + 3)          // borders + text + scrollbar
+#define TERM_WIN_H    (TERM_VIEW + 2)       // title bar + viewport + bottom
+#define TERM_MAX_LINES 200
+
+// Manta window default size.
+#define MANTA_WIN_W   64
+#define MANTA_WIN_H   16
+
+// Taskbar button zones (row TASKBAR_Y).
+#define DOCK_MANTA_X0 9
+#define DOCK_MANTA_X1 15
+#define DOCK_MICO_X0  17
+#define DOCK_MICO_X1  22
+#define DOCK_TERM_X0  24
+#define DOCK_TERM_X1  33
+
+// ---------------------------------------------------------------------------
+// Terminal model (one instance per terminal app)
+// ---------------------------------------------------------------------------
 typedef struct {
     char ch;
     unsigned char attr; // VGA attribute byte
 } TermCell;
 
-static TermCell g_Term[TERM_MAX_LINES][79];
-static int g_TermLines = 1;
-static int g_CurRow = 0;
-static int g_CurCol = 0;
-static unsigned char g_CurAttr = 0x07;
-static int g_ScrollBack = 0; // lines scrolled up from the bottom
-
-// --- damage tracking ---
-// draw() only recomposes/presents regions whose source data changed.
-//   dirty_terminal: shell output fed the terminal model (term_feed)
-//   dirty_scroll:   viewport offset actually changed (wheel/drag/PgUp/PgDn,
-//                   guarded by a before/after comparison at each site)
-//   (mouse position is tracked for hit-testing only; there is no pointer
-//    highlight/overlay in text mode)
-//   dirty_chrome:   window frame/title/close button (forces dependents)
-//   dirty_status:   status line text (shell starting/dead/running)
 typedef struct {
-    int dirty_terminal;
-    int dirty_scroll;
-    int dirty_chrome;
-    int dirty_status;
-} DamageFlags;
+    TermCell cells[TERM_MAX_LINES][TERM_W];
+    int lines;          // lines in use (>= 1)
+    int curRow, curCol;
+    unsigned char curAttr;
+    // ANSI parser state.
+    int escState, csiParams[4], csiCount, csiCur, csiHave;
+    int scrollBack;     // lines scrolled up from the bottom
+} Term;
 
-static DamageFlags g_Damage;
+static Term g_ShellTerm;
+static Term g_MicoTerm;
 
-static void damage_clear(void)
-{
-    memset(&g_Damage, 0, sizeof(g_Damage));
-}
-
-static void damage_all(void)
-{
-    g_Damage.dirty_terminal = 1;
-    g_Damage.dirty_scroll = 1;
-    g_Damage.dirty_chrome = 1;
-    g_Damage.dirty_status = 1;
-}
-
-static int damage_any(void)
-{
-    return g_Damage.dirty_terminal || g_Damage.dirty_scroll ||
-           g_Damage.dirty_chrome || g_Damage.dirty_status;
-}
-
-static int g_MouseX = 40;
-static int g_MouseY = 10;
-
-// Framebuffer presentation: when g_FbMode is set the GUI renders its text
-// grid as pixels at 1280x720 (2x scale) instead of the VGA text console.
-static int g_FbMode = 0;
-static int g_FbTextUnavailable = 0;
-
-static int g_ShellPid = -1;
-static int g_ShellDead = 0;
-static int g_ShellStatus = 0;
-static int g_InWrite = -1;  // pipe write end -> shell stdin
-static int g_OutRead = -1;  // pipe read end <- shell stdout
-
-// --- terminal model ---
-
-static void term_put_cell(int row, int col, char c, unsigned char attr)
+static void term_put_cell(Term* t, int row, int col, char c, unsigned char attr)
 {
     if (row < 0 || row >= TERM_MAX_LINES || col < 0 || col >= TERM_W)
         return;
-    g_Term[row][col].ch = c;
-    g_Term[row][col].attr = attr;
+    t->cells[row][col].ch = c;
+    t->cells[row][col].attr = attr;
 }
 
-static void term_new_line(void)
+static void term_new_line(Term* t)
 {
-    if (g_TermLines >= TERM_MAX_LINES)
+    if (t->lines >= TERM_MAX_LINES)
     {
         // Drop the oldest line.
-        memmove(&g_Term[0][0], &g_Term[1][0],
+        memmove(&t->cells[0][0], &t->cells[1][0],
                 (size_t)(TERM_MAX_LINES - 1) * TERM_W * sizeof(TermCell));
-        g_TermLines = TERM_MAX_LINES - 1;
-        if (g_CurRow > 0)
-            g_CurRow--;
+        t->lines = TERM_MAX_LINES - 1;
+        if (t->curRow > 0)
+            t->curRow--;
     }
-    if (g_CurRow + 1 >= g_TermLines)
-        g_TermLines = g_CurRow + 2;
-    g_CurRow++;
-    if (g_CurRow >= TERM_MAX_LINES)
-        g_CurRow = TERM_MAX_LINES - 1;
+    if (t->curRow + 1 >= t->lines)
+        t->lines = t->curRow + 2;
+    t->curRow++;
+    if (t->curRow >= TERM_MAX_LINES)
+        t->curRow = TERM_MAX_LINES - 1;
     for (int i = 0; i < TERM_W; i++)
-        term_put_cell(g_CurRow, i, ' ', 0x07);
+        term_put_cell(t, t->curRow, i, ' ', 0x07);
 }
 
-static void term_clear_all(void)
+static void term_clear(Term* t)
 {
     for (int r = 0; r < TERM_MAX_LINES; r++)
         for (int c = 0; c < TERM_W; c++)
-            term_put_cell(r, c, ' ', 0x07);
-    g_TermLines = 1;
-    g_CurRow = 0;
-    g_CurCol = 0;
+            term_put_cell(t, r, c, ' ', 0x07);
+    t->lines = 1;
+    t->curRow = 0;
+    t->curCol = 0;
+    t->curAttr = 0x07;
+    t->escState = 0;
+    t->csiParams[0] = t->csiParams[1] = t->csiParams[2] = t->csiParams[3] = -1;
+    t->csiCount = 0;
+    t->csiCur = 0;
+    t->csiHave = 0;
+    t->scrollBack = 0;
 }
 
-static void term_putc(char c)
+static void term_putc(Term* t, char c)
 {
     if (c == '\n')
     {
-        g_CurCol = 0;
-        term_new_line();
+        t->curCol = 0;
+        term_new_line(t);
         return;
     }
     if (c == '\r')
     {
-        g_CurCol = 0;
+        t->curCol = 0;
         return;
     }
     if (c == '\b')
     {
-        if (g_CurCol > 0)
-            g_CurCol--;
+        if (t->curCol > 0)
+            t->curCol--;
         return;
     }
     if (c == '\t')
     {
-        while (g_CurCol % 4 != 0)
-            term_putc(' ');
+        while (t->curCol % 4 != 0)
+            term_putc(t, ' ');
         return;
     }
     if (c < 32 || c == 127)
         return;
 
-    if (g_CurCol >= TERM_W)
+    if (t->curCol >= TERM_W)
     {
-        g_CurCol = 0;
-        term_new_line();
+        t->curCol = 0;
+        term_new_line(t);
     }
-    term_put_cell(g_CurRow, g_CurCol, c, g_CurAttr);
-    g_CurCol++;
+    term_put_cell(t, t->curRow, t->curCol, c, t->curAttr);
+    t->curCol++;
 }
-
-// ANSI parser state (subset, mirroring the kernel VGA parser).
-static int g_EscState = 0;
-static int g_CsiParams[4];
-static int g_CsiCount = 0;
-static int g_CsiCur = 0;
-static int g_CsiHave = 0;
 
 static const unsigned char kAnsiToVga[8] = {0, 4, 2, 6, 1, 5, 3, 7};
 
-static void term_sgr(void)
+static void term_sgr(Term* t)
 {
-    int n = g_CsiCount;
-    if (n <= 0 || (n == 1 && g_CsiParams[0] < 0))
+    int n = t->csiCount;
+    if (n <= 0 || (n == 1 && t->csiParams[0] < 0))
     {
-        g_CurAttr = 0x07;
+        t->curAttr = 0x07;
         return;
     }
     for (int i = 0; i < n && i < 4; i++)
     {
-        int p = g_CsiParams[i] < 0 ? 0 : g_CsiParams[i];
+        int p = t->csiParams[i] < 0 ? 0 : t->csiParams[i];
         if (p == 0)
-            g_CurAttr = 0x07;
+            t->curAttr = 0x07;
         else if (p == 1)
-            g_CurAttr |= 0x08;
+            t->curAttr |= 0x08;
         else if (p == 7 || p == 27)
-            g_CurAttr = (unsigned char)(((g_CurAttr & 0x0F) << 4) | ((g_CurAttr >> 4) & 0x0F));
+            t->curAttr = (unsigned char)(((t->curAttr & 0x0F) << 4) | ((t->curAttr >> 4) & 0x0F));
         else if (p >= 30 && p <= 37)
-            g_CurAttr = (unsigned char)((g_CurAttr & 0xF0) | kAnsiToVga[p - 30]);
+            t->curAttr = (unsigned char)((t->curAttr & 0xF0) | kAnsiToVga[p - 30]);
         else if (p == 39)
-            g_CurAttr = (unsigned char)((g_CurAttr & 0xF0) | 0x07);
+            t->curAttr = (unsigned char)((t->curAttr & 0xF0) | 0x07);
         else if (p >= 40 && p <= 47)
-            g_CurAttr = (unsigned char)((g_CurAttr & 0x0F) | (kAnsiToVga[p - 40] << 4));
+            t->curAttr = (unsigned char)((t->curAttr & 0x0F) | (kAnsiToVga[p - 40] << 4));
         else if (p == 49)
-            g_CurAttr = (unsigned char)(g_CurAttr & 0x0F);
+            t->curAttr = (unsigned char)(t->curAttr & 0x0F);
         else if (p >= 90 && p <= 97)
-            g_CurAttr = (unsigned char)((g_CurAttr & 0xF0) | (kAnsiToVga[p - 90] + 8));
+            t->curAttr = (unsigned char)((t->curAttr & 0xF0) | (kAnsiToVga[p - 90] + 8));
         else if (p >= 100 && p <= 107)
-            g_CurAttr = (unsigned char)((g_CurAttr & 0x0F) | (((kAnsiToVga[p - 100] + 8) << 4) & 0xF0));
+            t->curAttr = (unsigned char)((t->curAttr & 0x0F) | (((kAnsiToVga[p - 100] + 8) << 4) & 0xF0));
     }
 }
 
-static void term_csi_final(char fin)
+static void term_csi_final(Term* t, char fin)
 {
-    int p0 = g_CsiCount > 0 ? g_CsiParams[0] : -1;
-    int p1 = g_CsiCount > 1 ? g_CsiParams[1] : -1;
+    int p0 = t->csiCount > 0 ? t->csiParams[0] : -1;
 
     switch (fin)
     {
         case 'H':
         case 'f':
-            // Screen-relative in practice (shell only homes after clear).
-            g_CurRow = p0 > 0 ? p0 - 1 : 0;
-            g_CurCol = p1 > 0 ? p1 - 1 : 0;
-            if (g_CurRow >= g_TermLines)
-                g_CurRow = g_TermLines - 1;
-            if (g_CurRow < 0)
-                g_CurRow = 0;
-            if (g_CurCol < 0)
-                g_CurCol = 0;
-            if (g_CurCol >= TERM_W)
-                g_CurCol = TERM_W - 1;
+            t->curRow = p0 > 0 ? p0 - 1 : 0;
+            t->curCol = t->csiCount > 1 && t->csiParams[1] > 0 ? t->csiParams[1] - 1 : 0;
+            if (t->curRow >= t->lines)
+                t->curRow = t->lines - 1;
+            if (t->curRow < 0)
+                t->curRow = 0;
+            if (t->curCol < 0)
+                t->curCol = 0;
+            if (t->curCol >= TERM_W)
+                t->curCol = TERM_W - 1;
             break;
         case 'A':
-            g_CurRow -= p0 > 0 ? p0 : 1;
-            if (g_CurRow < 0) g_CurRow = 0;
+            t->curRow -= p0 > 0 ? p0 : 1;
+            if (t->curRow < 0) t->curRow = 0;
             break;
         case 'B':
-            g_CurRow += p0 > 0 ? p0 : 1;
-            if (g_CurRow >= g_TermLines)
+            t->curRow += p0 > 0 ? p0 : 1;
+            if (t->curRow >= t->lines)
             {
-                g_CurRow = g_TermLines - 1;
-                term_new_line();
+                t->curRow = t->lines - 1;
+                term_new_line(t);
             }
             break;
         case 'C':
-            g_CurCol += p0 > 0 ? p0 : 1;
-            if (g_CurCol >= TERM_W) g_CurCol = TERM_W - 1;
+            t->curCol += p0 > 0 ? p0 : 1;
+            if (t->curCol >= TERM_W) t->curCol = TERM_W - 1;
             break;
         case 'D':
-            g_CurCol -= p0 > 0 ? p0 : 1;
-            if (g_CurCol < 0) g_CurCol = 0;
+            t->curCol -= p0 > 0 ? p0 : 1;
+            if (t->curCol < 0) t->curCol = 0;
             break;
         case 'J':
             if (p0 == 2)
             {
-                term_clear_all();
+                term_clear(t);
             }
             else
             {
-                for (int c = g_CurCol; c < TERM_W; c++)
-                    term_put_cell(g_CurRow, c, ' ', g_CurAttr);
-                g_TermLines = g_CurRow + 1;
+                for (int c = t->curCol; c < TERM_W; c++)
+                    term_put_cell(t, t->curRow, c, ' ', t->curAttr);
+                t->lines = t->curRow + 1;
             }
             break;
         case 'K':
-            for (int c = g_CurCol; c < TERM_W; c++)
-                term_put_cell(g_CurRow, c, ' ', g_CurAttr);
+            for (int c = t->curCol; c < TERM_W; c++)
+                term_put_cell(t, t->curRow, c, ' ', t->curAttr);
             break;
         case 'm':
-            term_sgr();
+            term_sgr(t);
             break;
         default:
             break;
     }
 }
 
-static void term_feed(const char* data, int len)
+static void term_feed(Term* t, const char* data, int len)
 {
-    if (len > 0)
-        g_Damage.dirty_terminal = 1;
     for (int i = 0; i < len; i++)
     {
         char c = data[i];
-        if (g_EscState == 1)
+        if (t->escState == 1)
         {
-            g_EscState = (c == '[') ? 2 : 0;
-            if (g_EscState == 2)
+            t->escState = (c == '[') ? 2 : 0;
+            if (t->escState == 2)
             {
-                g_CsiParams[0] = g_CsiParams[1] = g_CsiParams[2] = g_CsiParams[3] = -1;
-                g_CsiCount = 1;
-                g_CsiCur = 0;
-                g_CsiHave = 0;
+                t->csiParams[0] = t->csiParams[1] = t->csiParams[2] = t->csiParams[3] = -1;
+                t->csiCount = 1;
+                t->csiCur = 0;
+                t->csiHave = 0;
             }
             continue;
         }
-        if (g_EscState == 2)
+        if (t->escState == 2)
         {
             if (c >= '0' && c <= '9')
             {
-                g_CsiCur = g_CsiCur * 10 + (c - '0');
-                if (g_CsiCur > 10000) g_CsiCur = 10000;
-                g_CsiHave = 1;
+                t->csiCur = t->csiCur * 10 + (c - '0');
+                if (t->csiCur > 10000) t->csiCur = 10000;
+                t->csiHave = 1;
                 continue;
             }
             if (c == ';')
             {
-                if (g_CsiCount <= 4)
-                    g_CsiParams[g_CsiCount - 1] = g_CsiHave ? g_CsiCur : -1;
-                g_CsiCount++;
-                g_CsiCur = 0;
-                g_CsiHave = 0;
+                if (t->csiCount <= 4)
+                    t->csiParams[t->csiCount - 1] = t->csiHave ? t->csiCur : -1;
+                t->csiCount++;
+                t->csiCur = 0;
+                t->csiHave = 0;
                 continue;
             }
             if (c >= 0x3C && c <= 0x3F)
                 continue;
             if (c >= 0x40 && c <= 0x7E)
             {
-                if (g_CsiCount >= 1 && g_CsiCount <= 4)
-                    g_CsiParams[g_CsiCount - 1] = g_CsiHave ? g_CsiCur : -1;
-                g_EscState = 0;
-                term_csi_final(c);
+                if (t->csiCount >= 1 && t->csiCount <= 4)
+                    t->csiParams[t->csiCount - 1] = t->csiHave ? t->csiCur : -1;
+                t->escState = 0;
+                term_csi_final(t, c);
                 continue;
             }
-            g_EscState = 0;
+            t->escState = 0;
             continue;
         }
         if (c == 0x1B)
         {
-            g_EscState = 1;
+            t->escState = 1;
             continue;
         }
-        term_putc(c);
+        term_putc(t, c);
     }
 }
 
-// --- drawing ---
-
-static void cup(int row0, int col0)
-{
-    printf("\x1b[%d;%dH", row0 + 1, col0 + 1);
-}
-
-static int max_scroll_back(void)
-{
-    int m = g_TermLines - VIEW_ROWS;
-    return m > 0 ? m : 0;
-}
-
-static void clamp_scroll(void)
-{
-    if (g_ScrollBack < 0)
-        g_ScrollBack = 0;
-    if (g_ScrollBack > max_scroll_back())
-        g_ScrollBack = max_scroll_back();
-}
-
+// ---------------------------------------------------------------------------
+// Output helpers (ANSI fallback when SYS_PRESENT_FRAME is unavailable)
+// ---------------------------------------------------------------------------
 static char g_OutBuf[4096];
 static int g_OutLen = 0;
 
@@ -424,7 +380,9 @@ static void out_sgr_for_attr(unsigned char attr)
     out_ch('m');
 }
 
-// Shadow frame for differential rendering (eliminates full-screen flicker).
+// ---------------------------------------------------------------------------
+// Text frame helpers
+// ---------------------------------------------------------------------------
 typedef struct {
     char ch;
     unsigned char attr;
@@ -433,6 +391,7 @@ typedef struct {
 static ScreenCell g_Shadow[25][80];
 static ScreenCell g_Frame[25][80];
 static int g_ShadowValid = 0;
+static SyscallFrame g_SysFrame;
 
 static void frame_put(ScreenCell frame[25][80], int row, int col, char ch, unsigned char attr)
 {
@@ -454,18 +413,735 @@ static void frame_puts(ScreenCell frame[25][80], int row, int col, const char* s
         frame_put(frame, row, col + i, s[i], attr);
 }
 
-// --- frame composition ---
-// g_Frame is a persistent composed frame: regions not damaged keep their
-// previous cells, so a pointer-only present only touches the old/new pointer
-// cells. g_FrameValid is cleared until the first successful compose+present.
+// ---------------------------------------------------------------------------
+// Apps and windows
+// ---------------------------------------------------------------------------
+#define APP_MANTA 0
+#define APP_MICO  1
+#define APP_SHELL 2
+#define NUM_APPS  3
 
-static int g_FrameValid = 0;
-static int g_PresentUnavailable = 0; // latched once present_frame() returns -1
-static SyscallFrame g_SysFrame;
+typedef struct {
+    int open;
+    int minimized;
+    int maximized;
+    int x, y, w, h;     // outer rect, border included
+    int px, py, pw, ph; // restore rect while maximized
+    int z;             // z-order, higher = front
+} AppWindow;
 
-static void compose_chrome(ScreenCell frame[25][80])
+static AppWindow g_Win[NUM_APPS];
+static int g_Focus = -1;   // focused app, -1 = desktop
+static int g_NextZ = 1;
+static int g_DragApp = -1; // window being dragged
+static int g_DragDX = 0;
+static int g_DragDY = 0;
+static int g_DragScroll = -1; // terminal app whose scrollbar is dragged
+
+static int g_FbMode = 0;
+static int g_FbTextUnavailable = 0;
+static int g_PresentUnavailable = 0;
+
+static int g_MouseX = 40;
+static int g_MouseY = 10;
+
+static const char* app_title(int app)
 {
-    // Desktop background: pure black (dark theme).
+    switch (app)
+    {
+        case APP_MANTA: return "Manta";
+        case APP_MICO:  return "Mico";
+        default:        return "RazOS Terminal";
+    }
+}
+
+static Term* term_for(int app)
+{
+    return app == APP_MICO ? &g_MicoTerm : &g_ShellTerm;
+}
+
+static int term_view_rows(int app)
+{
+    int rows = g_Win[app].h - 2;
+    return rows > 0 ? rows : 1;
+}
+
+static int term_view_top(Term* t, int rows)
+{
+    int top = t->lines - rows - t->scrollBack;
+    return top > 0 ? top : 0;
+}
+
+static int term_max_scroll(Term* t, int rows)
+{
+    int m = t->lines - rows;
+    return m > 0 ? m : 0;
+}
+
+static void term_clamp_scroll(Term* t, int rows)
+{
+    if (t->scrollBack < 0)
+        t->scrollBack = 0;
+    if (t->scrollBack > term_max_scroll(t, rows))
+        t->scrollBack = term_max_scroll(t, rows);
+}
+
+// ---------------------------------------------------------------------------
+// Sessions: the shell and the Mico editor
+// ---------------------------------------------------------------------------
+static int g_ShellIn = -1, g_ShellOut = -1, g_ShellPid = -1, g_ShellDead = 0;
+static int g_MicoIn = -1, g_MicoOut = -1, g_MicoPid = -1, g_MicoDead = 1;
+
+static int start_session(const char* path, char* const* argv, int* inFd, int* outFd, const char* name)
+{
+    (void)name;
+    int inPipe[2];
+    int outPipe[2];
+    if (pipe(inPipe) != 0 || pipe(outPipe) != 0)
+        return -1;
+
+    int savedIn = dup(0);
+    int savedOut = dup(1);
+    int savedErr = dup(2);
+
+    (void)terminal_session(inPipe[1], outPipe[0], TERM_W, TERM_VIEW);
+
+    dup2(inPipe[0], 0);
+    dup2(outPipe[1], 1);
+    if (savedErr >= 0)
+        dup2(outPipe[1], 2); // the app's stderr shows in its terminal too
+    close(inPipe[0]);
+    close(outPipe[1]);
+
+    int pid = spawn(path, argv, (char* const*)0);
+
+    if (savedIn >= 0) { dup2(savedIn, 0); close(savedIn); }
+    if (savedOut >= 0) { dup2(savedOut, 1); close(savedOut); }
+    if (savedErr >= 0) { dup2(savedErr, 2); close(savedErr); }
+
+    if (pid < 0)
+    {
+        close(inPipe[1]);
+        close(outPipe[0]);
+        return -1;
+    }
+    *inFd = inPipe[1];
+    *outFd = outPipe[0];
+    return pid;
+}
+
+static int start_shell(void)
+{
+    char* argv[2];
+    argv[0] = "shell";
+    argv[1] = 0;
+    int pid = start_session("/bin/shell.elf", argv, &g_ShellIn, &g_ShellOut, "shell");
+    if (pid < 0)
+        return -1;
+    g_ShellPid = pid;
+    g_ShellDead = 0;
+    return 0;
+}
+
+static void stop_shell(void)
+{
+    if (g_ShellPid > 0 && !g_ShellDead)
+    {
+        kill(g_ShellPid, SIGTERM);
+        int st = 0;
+        waitpid(g_ShellPid, &st, 0);
+        g_ShellDead = 1;
+    }
+    if (g_ShellIn >= 0) { close(g_ShellIn); g_ShellIn = -1; }
+    if (g_ShellOut >= 0) { close(g_ShellOut); g_ShellOut = -1; }
+}
+
+// ---------------------------------------------------------------------------
+// Manta: file manager state
+// ---------------------------------------------------------------------------
+#define MANTA_MAX_ENTRIES 160
+
+typedef struct {
+    char name[64];
+    unsigned int size;
+    unsigned char isDir;
+} MantaEntry;
+
+static const char* const g_MantaPlaceNames[] = { "Home", "bin", "usr", "boot", "RazOS" };
+static const char* const g_MantaPlacePaths[] = { "/", "/bin", "/usr", "/boot", "/" };
+#define MANTA_PLACE_COUNT 5
+
+static char g_MantaPath[128] = "/";
+static MantaEntry g_MantaEntries[MANTA_MAX_ENTRIES];
+static int g_MantaCount = 0;
+static int g_MantaSel = 0;
+static int g_MantaTop = 0;
+static int g_MantaSideSel = 0;
+static char g_MantaMsg[96];
+
+#define MP_NONE    0
+#define MP_NEWDIR  1
+#define MP_RENAME  2
+#define MP_GOTO    3
+#define MP_DELETE  4
+#define MP_FILTER  5
+static int g_MantaPrompt = MP_NONE;
+static char g_MantaInput[64];
+static int g_MantaInputLen = 0;
+
+// View options: name filter and sort order (dirs always first).
+// 0 = name asc, 1 = name desc, 2 = size asc, 3 = size desc.
+static char g_MantaFilter[64];
+static int g_MantaSort = 0;
+
+// Clipboard: a copied (or cut) path pasted into the current directory.
+static char g_MantaClip[160];
+static int g_MantaClipCut = 0;
+
+// One-level trash undo: the last delete moved <from> to <to>.
+static char g_MantaTrashFrom[160];
+static char g_MantaTrashTo[160];
+static int g_MantaTrashValid = 0;
+
+static int manta_stricmp(const char* a, const char* b)
+{
+    while (*a && *b)
+    {
+        char ca = *a, cb = *b;
+        if (ca >= 'A' && ca <= 'Z') ca = (char)(ca - 'A' + 'a');
+        if (cb >= 'A' && cb <= 'Z') cb = (char)(cb - 'A' + 'a');
+        if (ca != cb)
+            return (unsigned char)ca - (unsigned char)cb;
+        a++;
+        b++;
+    }
+    return (unsigned char)*a - (unsigned char)*b;
+}
+
+static void manta_set_msg(const char* msg)
+{
+    snprintf(g_MantaMsg, sizeof(g_MantaMsg), "%s", msg ? msg : "");
+}
+
+// Case-insensitive substring test (for the name filter).
+static int contains_ci(const char* hay, const char* needle)
+{
+    if (!needle[0])
+        return 1;
+    for (int i = 0; hay[i]; i++)
+    {
+        int j = 0;
+        while (needle[j] && hay[i + j])
+        {
+            char a = hay[i + j], b = needle[j];
+            if (a >= 'A' && a <= 'Z') a = (char)(a - 'A' + 'a');
+            if (b >= 'A' && b <= 'Z') b = (char)(b - 'A' + 'a');
+            if (a != b)
+                break;
+            j++;
+        }
+        if (!needle[j])
+            return 1;
+    }
+    return 0;
+}
+
+// True when `a` sorts before `b` under the current sort order. Directories
+// always come first; the size keys only reorder files.
+static int manta_before(const MantaEntry* a, const MantaEntry* b)
+{
+    if (a->isDir != b->isDir)
+        return a->isDir;
+    int cmp;
+    if (g_MantaSort == 0 || g_MantaSort == 1)
+        cmp = manta_stricmp(a->name, b->name);
+    else
+        cmp = (a->size < b->size) ? -1 : (a->size > b->size);
+    if (g_MantaSort == 1 || g_MantaSort == 3)
+        cmp = -cmp;
+    return cmp <= 0;
+}
+
+static void manta_load(const char* path)
+{
+    int fd = opendir(path);
+    if (fd < 0)
+    {
+        manta_set_msg("Cannot open directory");
+        return;
+    }
+
+    g_MantaCount = 0;
+    SyscallDirent ent;
+    while (g_MantaCount < MANTA_MAX_ENTRIES && readdir_fd(fd, &ent) == 1)
+    {
+        if (g_MantaFilter[0] && !contains_ci(ent.name, g_MantaFilter))
+            continue;
+        MantaEntry* e = &g_MantaEntries[g_MantaCount++];
+        snprintf(e->name, sizeof(e->name), "%s", ent.name);
+        e->isDir = ent.isDir;
+        e->size = ent.size;
+    }
+    close(fd);
+
+    // Insertion sort with the current sort order.
+    for (int i = 1; i < g_MantaCount; i++)
+    {
+        MantaEntry tmp = g_MantaEntries[i];
+        int j = i - 1;
+        while (j >= 0 && !manta_before(&g_MantaEntries[j], &tmp))
+        {
+            g_MantaEntries[j + 1] = g_MantaEntries[j];
+            j--;
+        }
+        g_MantaEntries[j + 1] = tmp;
+    }
+
+    snprintf(g_MantaPath, sizeof(g_MantaPath), "%s", path);
+    g_MantaSel = 0;
+    g_MantaTop = 0;
+    g_MantaMsg[0] = '\0';
+}
+
+static void manta_child_path(char* out, unsigned int cap, const char* name)
+{
+    if (g_MantaPath[0] == '/' && g_MantaPath[1] == '\0')
+        snprintf(out, cap, "/%s", name);
+    else
+        snprintf(out, cap, "%s/%s", g_MantaPath, name);
+}
+
+static void manta_parent_path(char* out, unsigned int cap)
+{
+    snprintf(out, cap, "%s", g_MantaPath);
+    int len = (int)strlen(out);
+    if (len <= 1)
+    {
+        snprintf(out, cap, "/");
+        return;
+    }
+    while (len > 1 && out[len - 1] != '/')
+        len--;
+    if (len > 1)
+        len--; // drop the separating slash
+    out[len] = '\0';
+    if (out[0] == '\0')
+        snprintf(out, cap, "/");
+}
+
+static MantaEntry* manta_selected(void)
+{
+    if (g_MantaSel < 0 || g_MantaSel >= g_MantaCount)
+        return 0;
+    return &g_MantaEntries[g_MantaSel];
+}
+
+// Defined with the input handling below; also used by the menus.
+static void manta_open_selected(void);
+static void manta_copy_selected(int cut);
+static void manta_paste(void);
+static void manta_undo_trash(void);
+
+static int manta_rows(void)
+{
+    int rows = g_Win[APP_MANTA].h - 4; // minus borders, toolbar and status
+    return rows > 0 ? rows : 1;
+}
+
+static void manta_clamp(void)
+{
+    int rows = manta_rows();
+    if (g_MantaSel < 0)
+        g_MantaSel = 0;
+    if (g_MantaSel >= g_MantaCount)
+        g_MantaSel = g_MantaCount > 0 ? g_MantaCount - 1 : 0;
+    if (g_MantaSel < g_MantaTop)
+        g_MantaTop = g_MantaSel;
+    if (g_MantaSel >= g_MantaTop + rows)
+        g_MantaTop = g_MantaSel - rows + 1;
+    if (g_MantaTop < 0)
+        g_MantaTop = 0;
+}
+
+static int has_suffix(const char* s, const char* suffix)
+{
+    int ls = (int)strlen(s), lf = (int)strlen(suffix);
+    if (lf > ls)
+        return 0;
+    return strcmp(s + ls - lf, suffix) == 0;
+}
+
+// ---------------------------------------------------------------------------
+// Window management
+// ---------------------------------------------------------------------------
+static void win_focus(int app);
+
+static void win_init(void)
+{
+    memset(g_Win, 0, sizeof(g_Win));
+
+    g_Win[APP_MANTA].x = 14; g_Win[APP_MANTA].y = 4;
+    g_Win[APP_MANTA].w = MANTA_WIN_W; g_Win[APP_MANTA].h = MANTA_WIN_H;
+
+    g_Win[APP_MICO].x = 18; g_Win[APP_MICO].y = 6;
+    g_Win[APP_MICO].w = TERM_WIN_W; g_Win[APP_MICO].h = TERM_WIN_H;
+
+    g_Win[APP_SHELL].x = 16; g_Win[APP_SHELL].y = 2;
+    g_Win[APP_SHELL].w = TERM_WIN_W; g_Win[APP_SHELL].h = TERM_WIN_H;
+}
+
+static int win_top_app(void)
+{
+    int best = -1, bestZ = -1;
+    for (int a = 0; a < NUM_APPS; a++)
+    {
+        if (g_Win[a].open && !g_Win[a].minimized && g_Win[a].z > bestZ)
+        {
+            bestZ = g_Win[a].z;
+            best = a;
+        }
+    }
+    return best;
+}
+
+static void win_focus(int app)
+{
+    if (app < 0 || !g_Win[app].open)
+        return;
+    g_Win[app].minimized = 0;
+    g_Win[app].z = g_NextZ++;
+    g_Focus = app;
+}
+
+static void win_minimize(int app)
+{
+    g_Win[app].minimized = 1;
+    if (g_Focus == app)
+        g_Focus = win_top_app();
+}
+
+static void win_maximize(int app)
+{
+    AppWindow* w = &g_Win[app];
+    if (!w->maximized)
+    {
+        w->px = w->x; w->py = w->y; w->pw = w->w; w->ph = w->h;
+        w->x = 0;
+        w->y = DESK_TOP;
+        w->w = SCREEN_W;
+        w->h = DESK_BOT - DESK_TOP + 1;
+        w->maximized = 1;
+    }
+    else
+    {
+        w->x = w->px; w->y = w->py; w->w = w->pw; w->h = w->ph;
+        w->maximized = 0;
+    }
+    win_focus(app);
+}
+
+static void mico_session_end(void);
+
+static void win_close(int app)
+{
+    if (!g_Win[app].open)
+        return;
+    g_Win[app].open = 0;
+    g_Win[app].minimized = 0;
+
+    if (app == APP_MICO)
+    {
+        if (g_MicoPid > 0)
+            kill(g_MicoPid, SIGTERM);
+        if (g_MicoIn >= 0) { close(g_MicoIn); g_MicoIn = -1; }
+        if (g_MicoOut >= 0) { close(g_MicoOut); g_MicoOut = -1; }
+        g_MicoPid = -1;
+        g_MicoDead = 1;
+        term_clear(&g_MicoTerm);
+    }
+
+    if (g_Focus == app)
+        g_Focus = win_top_app();
+}
+
+static void manta_write_shell(const char* cmd)
+{
+    if (g_ShellIn < 0 || g_ShellDead)
+        return;
+    char line[192];
+    snprintf(line, sizeof(line), "%s\n", cmd);
+    int len = (int)strlen(line);
+    int done = 0;
+    while (done < len)
+    {
+        int w = write_raw(g_ShellIn, line + done, (size_t)(len - done));
+        if (w > 0)
+            done += w;
+        else if (w == -11)
+            yield();
+        else
+            break;
+    }
+}
+
+// Spawn the editor (optionally on `file`) if it is not running.
+static void mico_launch(const char* file)
+{
+    if (!g_MicoDead && g_MicoPid > 0)
+        return;
+
+    char* argv[3];
+    argv[0] = "mico";
+    argv[1] = (char*)file; // NULL means "no file"
+    argv[2] = 0;
+
+    int pid = start_session("/bin/mico.elf", argv, &g_MicoIn, &g_MicoOut, "mico");
+    if (pid < 0)
+        return;
+    g_MicoPid = pid;
+    g_MicoDead = 0;
+    term_clear(&g_MicoTerm);
+}
+
+// Called when the Mico child's output hits EOF.
+static void mico_session_end(void)
+{
+    if (g_MicoOut >= 0) { close(g_MicoOut); g_MicoOut = -1; }
+    if (g_MicoIn >= 0) { close(g_MicoIn); g_MicoIn = -1; }
+    g_MicoPid = -1;
+    g_MicoDead = 1;
+    win_close(APP_MICO);
+}
+
+static void win_open(int app)
+{
+    AppWindow* w = &g_Win[app];
+    w->open = 1;
+    w->minimized = 0;
+    if (app == APP_MICO && (g_MicoDead || g_MicoPid <= 0))
+        mico_launch(0);
+    win_focus(app);
+}
+
+static int window_at(int mx, int my)
+{
+    int best = -1, bestZ = -1;
+    for (int a = 0; a < NUM_APPS; a++)
+    {
+        AppWindow* w = &g_Win[a];
+        if (!w->open || w->minimized)
+            continue;
+        if (mx >= w->x && mx < w->x + w->w && my >= w->y && my < w->y + w->h && w->z > bestZ)
+        {
+            bestZ = w->z;
+            best = a;
+        }
+    }
+    return best;
+}
+
+static void focus_cycle(int dir)
+{
+    int order[3] = { APP_MANTA, APP_MICO, APP_SHELL };
+    int cur = -1;
+    for (int i = 0; i < 3; i++)
+        if (order[i] == g_Focus)
+            cur = i;
+    for (int n = 1; n <= 3; n++)
+    {
+        int app = order[(cur + n * dir + 9) % 3];
+        if (g_Win[app].open)
+        {
+            win_focus(app);
+            return;
+        }
+    }
+    win_open(APP_SHELL);
+}
+
+// ---------------------------------------------------------------------------
+// Menus
+// ---------------------------------------------------------------------------
+#define ACT_NONE       0
+#define ACT_CLOSE      1
+#define ACT_MINIMIZE   2
+#define ACT_MAXIMIZE   3
+#define ACT_NEWFOLDER  4
+#define ACT_RENAME     5
+#define ACT_DELETE     6
+#define ACT_REFRESH    7
+#define ACT_HOME       8
+#define ACT_CLEAR      9
+#define ACT_SAVE       10
+#define ACT_OPEN       11
+#define ACT_COPY       12
+#define ACT_CUT        13
+#define ACT_PASTE      14
+#define ACT_UNDO       15
+#define ACT_SORT       16
+#define ACT_FILTER     17
+
+typedef struct {
+    const char* label;
+    int action;
+} MenuItem;
+
+typedef struct {
+    const char* title;
+    const MenuItem* items;
+} MenuDef;
+
+static const MenuItem k_MantaFile[] = {
+    { "Open", ACT_OPEN }, { "New Folder", ACT_NEWFOLDER }, { "Rename", ACT_RENAME },
+    { "Delete (to trash)", ACT_DELETE }, { "Copy", ACT_COPY }, { "Cut", ACT_CUT },
+    { "Paste", ACT_PASTE }, { "Undo Delete", ACT_UNDO }, { "Close Window", ACT_CLOSE },
+    { 0, 0 }
+};
+static const MenuItem k_MantaView[] = {
+    { "Refresh", ACT_REFRESH }, { "Home", ACT_HOME }, { "Sort", ACT_SORT },
+    { "Filter...", ACT_FILTER }, { 0, 0 }
+};
+static const MenuItem k_TermFile[] = {
+    { "Close Window", ACT_CLOSE }, { 0, 0 }
+};
+static const MenuItem k_TermEdit[] = {
+    { "Clear", ACT_CLEAR }, { 0, 0 }
+};
+static const MenuItem k_MicoFile[] = {
+    { "Close Window", ACT_CLOSE }, { 0, 0 }
+};
+static const MenuItem k_MicoEdit[] = {
+    { "Save (Ctrl+S)", ACT_SAVE }, { "Clear", ACT_CLEAR }, { 0, 0 }
+};
+
+static const MenuDef k_MantaMenus[] = { { "File", k_MantaFile }, { "View", k_MantaView } };
+static const MenuDef k_TermMenus[] = { { "File", k_TermFile }, { "Edit", k_TermEdit } };
+static const MenuDef k_MicoMenus[] = { { "File", k_MicoFile }, { "Edit", k_MicoEdit } };
+
+#define MENU_MAX_TITLES 4
+static const MenuDef* g_MenuDefs = 0;
+static int g_MenuTitleCount = 0;
+static int g_MenuTitleX[MENU_MAX_TITLES];
+static int g_MenuOpen = -1; // index of the open dropdown, -1 = none
+static int g_MenuX = 0;     // dropdown left edge
+
+static const MenuDef* menus_for(int app)
+{
+    if (app == APP_MANTA)
+    {
+        g_MenuTitleCount = 2;
+        return k_MantaMenus;
+    }
+    if (app == APP_MICO)
+    {
+        g_MenuTitleCount = 2;
+        return k_MicoMenus;
+    }
+    if (app == APP_SHELL)
+    {
+        g_MenuTitleCount = 2;
+        return k_TermMenus;
+    }
+    g_MenuTitleCount = 0;
+    return 0;
+}
+
+static void menu_action(int act)
+{
+    int app = g_Focus;
+    if (app < 0)
+        return;
+    switch (act)
+    {
+        case ACT_CLOSE: win_close(app); break;
+        case ACT_MINIMIZE: win_minimize(app); break;
+        case ACT_MAXIMIZE: win_maximize(app); break;
+        case ACT_NEWFOLDER:
+            if (app == APP_MANTA) { g_MantaPrompt = MP_NEWDIR; g_MantaInput[0] = 0; g_MantaInputLen = 0; }
+            break;
+        case ACT_RENAME:
+            if (app == APP_MANTA)
+            {
+                MantaEntry* e = manta_selected();
+                if (e)
+                {
+                    g_MantaPrompt = MP_RENAME;
+                    snprintf(g_MantaInput, sizeof(g_MantaInput), "%s", e->name);
+                    g_MantaInputLen = (int)strlen(g_MantaInput);
+                }
+            }
+            break;
+        case ACT_DELETE:
+            if (app == APP_MANTA)
+            {
+                MantaEntry* e = manta_selected();
+                if (e)
+                {
+                    char msg[96];
+                    snprintf(msg, sizeof(msg), "Delete %s%s? (y/n)", e->name, e->isDir ? "/" : "");
+                    manta_set_msg(msg);
+                    g_MantaPrompt = MP_DELETE;
+                }
+            }
+            break;
+        case ACT_REFRESH:
+            if (app == APP_MANTA) manta_load(g_MantaPath);
+            break;
+        case ACT_HOME:
+            if (app == APP_MANTA) manta_load("/");
+            break;
+        case ACT_CLEAR:
+            if (app != APP_MANTA) term_clear(term_for(app));
+            break;
+        case ACT_SAVE:
+            if (app == APP_MICO && g_MicoIn >= 0)
+            {
+                unsigned char ctrlS = 0x13;
+                (void)write_raw(g_MicoIn, &ctrlS, 1);
+            }
+            break;
+        case ACT_OPEN:
+            if (app == APP_MANTA) manta_open_selected();
+            break;
+        case ACT_COPY:
+            if (app == APP_MANTA) manta_copy_selected(0);
+            break;
+        case ACT_CUT:
+            if (app == APP_MANTA) manta_copy_selected(1);
+            break;
+        case ACT_PASTE:
+            if (app == APP_MANTA) manta_paste();
+            break;
+        case ACT_UNDO:
+            if (app == APP_MANTA) manta_undo_trash();
+            break;
+        case ACT_SORT:
+            if (app == APP_MANTA)
+            {
+                g_MantaSort = (g_MantaSort + 1) % 4;
+                manta_load(g_MantaPath);
+            }
+            break;
+        case ACT_FILTER:
+            if (app == APP_MANTA)
+            {
+                g_MantaPrompt = MP_FILTER;
+                snprintf(g_MantaInput, sizeof(g_MantaInput), "%s", g_MantaFilter);
+                g_MantaInputLen = (int)strlen(g_MantaInput);
+            }
+            break;
+        default:
+            break;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Composition: desktop, windows, menubar, taskbar, menus
+// ---------------------------------------------------------------------------
+static int g_DesktopSel = -1; // keyboard-selected desktop icon
+
+static void compose_desktop(ScreenCell frame[25][80])
+{
     for (int y = 0; y < 25; y++)
         for (int x = 0; x < 80; x++)
         {
@@ -473,119 +1149,316 @@ static void compose_chrome(ScreenCell frame[25][80])
             frame[y][x].attr = 0x00;
         }
 
-    // --- Top menubar (macOS-style strip) ---
-    for (int x = 0; x < 80; x++)
-        frame_put(frame, 0, x, ' ', 0x0F);
-    frame_puts(frame, 0, 1, "RazOS", 0x0A);  // green brand mark
-    frame_puts(frame, 0, 8, "Terminal", 0x0F);
-    frame_puts(frame, 0, 18, "Shell", 0x08);
-    frame_puts(frame, 0, 25, "Files", 0x08);
-    frame_puts(frame, 0, 32, "View", 0x08);
-    frame_puts(frame, 0, 68, "Ctrl+Q quit", 0x08);
-
-    // --- Window title bar ---
-    // Dark gray strip: traffic lights (macOS, left), centered title
-    // (Windows 11), close button (right).
-    for (int x = WIN_X0; x <= WIN_X1; x++)
-        frame_put(frame, WIN_TOP, x, ' ', 0x8F);
-    frame_put(frame, WIN_TOP, WIN_X0, (char)0xDA, 0x8F); // top-left corner
-    frame_put(frame, WIN_TOP, WIN_X1, (char)0xBF, 0x8F); // top-right corner
-    frame_put(frame, WIN_TOP, 2, (char)0x07, 0x8C);      // red dot
-    frame_put(frame, WIN_TOP, 4, (char)0x07, 0x8E);      // yellow dot
-    frame_put(frame, WIN_TOP, 6, (char)0x07, 0x8A);      // green dot
-    frame_puts(frame, WIN_TOP, 33, "RazOS Terminal", 0x8F);
-    frame_puts(frame, WIN_TOP, CLOSE_X0, "[X]", 0x8C);
-
-    // Side borders.
-    for (int y = VIEW_TOP; y <= WIN_BOT - 1; y++)
+    // Desktop icons: a colored block with a label underneath.
+    static const char* const labels[3] = { "Manta", "Mico", "Terminal" };
+    static const unsigned char colors[3] = { 0x2F, 0x1F, 0x8F }; // green/blue/gray
+    for (int i = 0; i < 3; i++)
     {
-        frame_put(frame, y, WIN_X0, (char)0xB3, 0x08);
-        frame_put(frame, y, WIN_X1, (char)0xB3, 0x08);
+        int row = 2 + i * 3;
+        int attr = colors[i];
+        if (g_DesktopSel == i)
+            attr = (unsigned char)(attr ^ 0x0F); // highlight tint
+        frame_put(frame, row, 2, (char)0xDB, attr);
+        frame_put(frame, row, 3, (char)0xDB, attr);
+        frame_put(frame, row, 4, (char)0xDB, attr);
+        frame_puts(frame, row + 1, 2, labels[i], g_DesktopSel == i ? 0x2F : 0x0F);
+    }
+}
+
+static void compose_terminal_content(ScreenCell frame[25][80], int app, int ix, int iy, int iw, int ih)
+{
+    Term* t = term_for(app);
+
+    for (int y = 0; y < ih; y++)
+        frame_fill(frame, iy + y, ix, iw, ' ', 0x07);
+
+    int rows = ih;
+    term_clamp_scroll(t, rows);
+    int viewTop = term_view_top(t, rows);
+    for (int r = 0; r < rows; r++)
+    {
+        int idx = viewTop + r;
+        if (idx >= t->lines)
+            continue;
+        for (int c = 0; c < TERM_W && c < iw - 1; c++)
+        {
+            TermCell* cell = &t->cells[idx][c];
+            frame_put(frame, iy + r, ix + c, cell->ch ? cell->ch : ' ', cell->attr);
+        }
+    }
+
+    // Scrollbar in the last interior column.
+    int sx = ix + iw - 1;
+    int total = t->lines > 0 ? t->lines : 1;
+    int thumb = (rows * rows) / total;
+    if (thumb < 1) thumb = 1;
+    if (thumb > rows) thumb = rows;
+    int ms = term_max_scroll(t, rows);
+    int start = 0;
+    if (ms > 0)
+        start = ((ms - t->scrollBack) * (rows - thumb)) / ms;
+    for (int r = 0; r < rows; r++)
+    {
+        if (r >= start && r < start + thumb)
+            frame_put(frame, iy + r, sx, (char)0xDB, 0x2F); // thumb
+        else
+            frame_put(frame, iy + r, sx, (char)0xB0, 0x08); // track
+    }
+}
+
+static void compose_manta_content(ScreenCell frame[25][80], int ix, int iy, int iw, int ih)
+{
+    int listTop = iy + 1;             // below the toolbar
+    int statusY = iy + ih - 1;
+    int rows = ih - 2;
+    if (rows < 1) rows = 1;
+    int sideW = 15;
+    int sepX = ix + sideW;
+    int listX = sepX + 2;
+    int listX1 = ix + iw - 1;
+    int sizeX = listX1 - 7;
+
+    manta_clamp();
+
+    // --- toolbar: path ---
+    frame_fill(frame, iy, ix, iw, ' ', 0x00);
+    frame_put(frame, iy, ix, (char)0x10, 0x0A);
+    frame_puts(frame, iy, ix + 2, g_MantaPath, 0x0F);
+
+    // --- sidebar ---
+    for (int y = listTop; y <= statusY - 1; y++)
+    {
+        frame_fill(frame, y, ix, sideW, ' ', 0x00);
+        frame_put(frame, y, sepX, (char)0xB3, 0x08);
+    }
+    int sy = listTop;
+    frame_puts(frame, sy++, ix, " Places", 0x08);
+    for (int i = 0; i < MANTA_PLACE_COUNT && sy < statusY; i++, sy++)
+    {
+        unsigned char attr = (i == g_MantaSideSel) ? 0x2F : 0x0F;
+        frame_fill(frame, sy, ix, sideW, ' ', attr);
+        frame_put(frame, sy, ix + 1, (char)(i == MANTA_PLACE_COUNT - 1 ? 0x02 : 0x10),
+                  (i == g_MantaSideSel) ? 0x2F : 0x0A);
+        frame_puts(frame, sy, ix + 3, g_MantaPlaceNames[i], attr);
+    }
+
+    // --- file list ---
+    for (int r = 0; r < rows; r++)
+    {
+        int idx = g_MantaTop + r;
+        int y = listTop + r;
+        int selected = (idx == g_MantaSel && idx < g_MantaCount);
+        unsigned char base = selected ? 0x2F : 0x00;
+
+        frame_fill(frame, y, listX, listX1 - listX + 1, ' ', base);
+        if (idx >= g_MantaCount)
+            continue;
+
+        MantaEntry* e = &g_MantaEntries[idx];
+        unsigned char nameAttr;
+        if (e->isDir)
+            nameAttr = selected ? 0x2F : 0x0B;
+        else if (has_suffix(e->name, ".elf"))
+            nameAttr = selected ? 0x2F : 0x0C;
+        else if (has_suffix(e->name, ".c") || has_suffix(e->name, ".h"))
+            nameAttr = selected ? 0x2F : 0x0E;
+        else if (has_suffix(e->name, ".txt") || has_suffix(e->name, ".md"))
+            nameAttr = selected ? 0x2F : 0x0F;
+        else
+            nameAttr = selected ? 0x2F : 0x07;
+
+        frame_put(frame, y, listX, e->isDir ? (char)0x10 : (char)0xFA,
+                  selected ? 0x2F : (e->isDir ? 0x0A : 0x08));
+        frame_puts(frame, y, listX + 2, e->name, nameAttr);
+        if (e->isDir)
+        {
+            int nl = (int)strlen(e->name);
+            if (listX + 2 + nl < sizeX)
+                frame_put(frame, y, listX + 2 + nl, '/', nameAttr);
+        }
+
+        char sz[16];
+        if (e->isDir)
+            snprintf(sz, sizeof(sz), "<DIR>");
+        else
+            snprintf(sz, sizeof(sz), "%u", e->size);
+        int sl = (int)strlen(sz);
+        frame_puts(frame, y, sizeX + 8 - sl, sz, selected ? 0x2F : 0x08);
+    }
+
+    // --- status / prompt ---
+    frame_fill(frame, statusY, ix, iw, ' ', 0x00);
+    if (g_MantaPrompt != MP_NONE)
+    {
+        const char* label = g_MantaPrompt == MP_NEWDIR ? "New folder: "
+                          : g_MantaPrompt == MP_RENAME ? "Rename to: "
+                          : g_MantaPrompt == MP_GOTO ? "Go to: "
+                          : "Confirm: ";
+        int x = ix + 1;
+        frame_puts(frame, statusY, x, label, 0x0A);
+        x += (int)strlen(label);
+        if (g_MantaPrompt == MP_DELETE)
+        {
+            frame_puts(frame, statusY, x, g_MantaMsg, 0x0E);
+        }
+        else
+        {
+            frame_puts(frame, statusY, x, g_MantaInput, 0x0F);
+            frame_put(frame, statusY, x + g_MantaInputLen, '_', 0x0F);
+        }
+        return;
+    }
+
+    char line[96];
+    MantaEntry* e = manta_selected();
+    if (g_MantaMsg[0])
+        snprintf(line, sizeof(line), "%s", g_MantaMsg);
+    else if (e)
+        snprintf(line, sizeof(line), "%d items   %s%s", g_MantaCount, e->name, e->isDir ? "/" : "");
+    else
+        snprintf(line, sizeof(line), "%d items", g_MantaCount);
+    frame_puts(frame, statusY, ix + 1, line, 0x0A);
+}
+
+static void compose_window(ScreenCell frame[25][80], int app)
+{
+    AppWindow* w = &g_Win[app];
+    int focused = (g_Focus == app);
+    unsigned char border = focused ? 0x0A : 0x08;
+    unsigned char titleBg = focused ? 0x8F : 0x80;
+
+    // Title bar.
+    for (int x = w->x; x < w->x + w->w; x++)
+        frame_put(frame, w->y, x, ' ', titleBg);
+    frame_put(frame, w->y, w->x, (char)0xDA, border);
+    frame_put(frame, w->y, w->x + w->w - 1, (char)0xBF, border);
+    frame_put(frame, w->y, w->x + 2, (char)0x07, 0x8C); // red: close
+    frame_put(frame, w->y, w->x + 4, (char)0x07, 0x8E); // yellow: minimize
+    frame_put(frame, w->y, w->x + 6, (char)0x07, 0x8A); // green: maximize
+    const char* title = app_title(app);
+    int tx = w->x + (w->w - (int)strlen(title)) / 2;
+    frame_puts(frame, w->y, tx, title, titleBg);
+    frame_puts(frame, w->y, w->x + w->w - 4, "[X]", focused ? 0x8C : 0x80);
+
+    // Interior.
+    for (int y = w->y + 1; y <= w->y + w->h - 2; y++)
+    {
+        frame_put(frame, y, w->x, (char)0xB3, border);
+        frame_put(frame, y, w->x + w->w - 1, (char)0xB3, border);
+        for (int x = w->x + 1; x < w->x + w->w - 1; x++)
+            frame_put(frame, y, x, ' ', 0x00);
     }
 
     // Bottom border.
-    frame_put(frame, WIN_BOT, WIN_X0, (char)0xC0, 0x08);
-    for (int x = WIN_X0 + 1; x < WIN_X1; x++)
-        frame_put(frame, WIN_BOT, x, (char)0xC4, 0x08);
-    frame_put(frame, WIN_BOT, WIN_X1, (char)0xD9, 0x08);
+    frame_put(frame, w->y + w->h - 1, w->x, (char)0xC0, border);
+    for (int x = w->x + 1; x < w->x + w->w - 1; x++)
+        frame_put(frame, w->y + w->h - 1, x, (char)0xC4, border);
+    frame_put(frame, w->y + w->h - 1, w->x + w->w - 1, (char)0xD9, border);
 
-    // --- Bottom dock / taskbar (Windows-style strip, Parrot green accent) ---
-    for (int x = 0; x < 80; x++)
-        frame_put(frame, SCREEN_ROWS - 1, x, ' ', 0x80);
-    frame_puts(frame, SCREEN_ROWS - 1, 1, " RazOS ", 0x2F); // green pill
-    frame_puts(frame, SCREEN_ROWS - 1, 9, "Terminal", 0x8F);
-    frame_puts(frame, SCREEN_ROWS - 1, 19, "shell", 0x88);
-    frame_puts(frame, SCREEN_ROWS - 1, 26, "mico", 0x88);
-    frame_puts(frame, SCREEN_ROWS - 1, 32, "files", 0x88);
-    frame_puts(frame, SCREEN_ROWS - 1, 68, "1280x720", 0x88);
+    // Content.
+    int ix = w->x + 1, iy = w->y + 1, iw = w->w - 2, ih = w->h - 2;
+    if (app == APP_MANTA)
+        compose_manta_content(frame, ix, iy, iw, ih);
+    else
+        compose_terminal_content(frame, app, ix, iy, iw, ih);
 }
 
-static void compose_terminal(ScreenCell frame[25][80], int viewTop)
+static void compose_menubar(ScreenCell frame[25][80])
 {
-    // Terminal viewport background.
-    for (int y = VIEW_TOP; y <= VIEW_BOT; y++)
-        frame_fill(frame, y, WIN_X0 + 1, SB_X - (WIN_X0 + 1), ' ', 0x07);
+    for (int x = 0; x < 80; x++)
+        frame_put(frame, MENUBAR_Y, x, ' ', 0x0F);
+    frame_puts(frame, MENUBAR_Y, 1, "RazOS", 0x0A);
 
-    // Terminal lines.
-    for (int r = 0; r < VIEW_ROWS; r++)
+    g_MenuDefs = g_Focus >= 0 ? menus_for(g_Focus) : 0;
+    int mx = 8;
+    if (g_MenuDefs == 0)
     {
-        int idx = viewTop + r;
-        if (idx >= g_TermLines)
-            continue;
-        for (int cix = 0; cix < TERM_W; cix++)
+        frame_puts(frame, MENUBAR_Y, mx, "Desktop", 0x0F);
+    }
+    else
+    {
+        for (int i = 0; i < g_MenuTitleCount; i++)
         {
-            TermCell* cell = &g_Term[idx][cix];
-            char ch = cell->ch ? cell->ch : ' ';
-            frame_put(frame, VIEW_TOP + r, WIN_X0 + 2 + cix, ch, cell->attr);
+            g_MenuTitleX[i] = mx;
+            unsigned char attr = (g_MenuOpen == i) ? 0x2F : (i == 0 ? 0x0F : 0x08);
+            frame_puts(frame, MENUBAR_Y, mx, g_MenuDefs[i].title, attr);
+            mx += (int)strlen(g_MenuDefs[i].title) + 2;
         }
     }
+
+    const char* hint = g_Focus == APP_MANTA ? "Enter:open n:new r:rename d:del Tab:apps"
+                     : g_Focus == APP_MICO  ? ":q quit  Ctrl+S save  Tab:apps"
+                     : g_Focus == APP_SHELL ? "Type commands  Tab:apps"
+                                            : "Click an icon or Tab";
+    int hx = 80 - (int)strlen(hint) - 1;
+    if (hx > mx)
+        frame_puts(frame, MENUBAR_Y, hx, hint, 0x08);
 }
 
-static void compose_scrollbar(ScreenCell frame[25][80])
+static void compose_taskbar(ScreenCell frame[25][80])
 {
-    int trackH = VIEW_ROWS;
-    int thumbSize = (g_TermLines > 0) ? (VIEW_ROWS * VIEW_ROWS) / g_TermLines : VIEW_ROWS;
-    if (thumbSize < 1)
-        thumbSize = 1;
-    if (thumbSize > trackH)
-        thumbSize = trackH;
-    int ms = max_scroll_back();
-    int thumbStart = 0;
-    if (ms > 0)
-        thumbStart = ((ms - g_ScrollBack) * (trackH - thumbSize)) / ms;
-    for (int r = 0; r < trackH; r++)
+    for (int x = 0; x < 80; x++)
+        frame_put(frame, TASKBAR_Y, x, ' ', 0x80);
+    frame_puts(frame, TASKBAR_Y, 1, " RazOS ", 0x2F);
+
+    static const int x0[3] = { DOCK_MANTA_X0, DOCK_MICO_X0, DOCK_TERM_X0 };
+    static const char* const labels[3] = { " Manta ", " Mico ", " Terminal " };
+    for (int a = 0; a < 3; a++)
     {
-        if (r >= thumbStart && r < thumbStart + thumbSize)
-            frame_put(frame, VIEW_TOP + r, SB_X, (char)0xDB, 0x2F); // green thumb
+        unsigned char attr;
+        if (!g_Win[a].open)
+            attr = 0x88;                    // not running
+        else if (g_Win[a].minimized)
+            attr = 0x87;                    // open but minimized (dim)
+        else if (g_Focus == a)
+            attr = 0x2F;                    // focused
         else
-            frame_put(frame, VIEW_TOP + r, SB_X, (char)0xB0, 0x08); // dim track
+            attr = 0x8F;                    // open in background
+        frame_puts(frame, TASKBAR_Y, x0[a], labels[a], attr);
     }
+
+    frame_puts(frame, TASKBAR_Y, 68, "1280x720", 0x88);
 }
 
-static void compose_status(ScreenCell frame[25][80])
+static void compose_menu_dropdown(ScreenCell frame[25][80])
 {
-    const char* msg = g_ShellPid < 0 && !g_ShellDead
-        ? "Starting shell..."
-        : (g_ShellDead
-            ? "[shell exited]  Ctrl+Q or click [X] to quit"
-            : "Wheel: scroll   Drag scrollbar   Ctrl+Q: quit");
-    int width = WIN_X1 - WIN_X0 - 1;
-    frame_fill(frame, STATUS_Y, WIN_X0 + 1, width, ' ', 0x00);
-    for (int i = 0; i + 1 < width && msg[i]; i++)
-        frame_put(frame, STATUS_Y, WIN_X0 + 2 + i, msg[i], 0x0A); // green status
+    if (g_MenuOpen < 0 || g_MenuDefs == 0)
+        return;
+    const MenuItem* items = g_MenuDefs[g_MenuOpen].items;
+    int n = 0, width = 0;
+    for (; items[n].label; n++)
+    {
+        int len = (int)strlen(items[n].label);
+        if (len > width)
+            width = len;
+    }
+    width += 4;
+
+    int x = g_MenuX;
+    if (x + width > 80)
+        x = 80 - width;
+
+    frame_put(frame, 1, x, (char)0xDA, 0x0F);
+    frame_fill(frame, 1, x + 1, width - 2, (char)0xC4, 0x0F);
+    frame_put(frame, 1, x + width - 1, (char)0xBF, 0x0F);
+    for (int i = 0; i < n; i++)
+    {
+        int y = 2 + i;
+        frame_put(frame, y, x, (char)0xB3, 0x0F);
+        frame_fill(frame, y, x + 1, width - 2, ' ', 0x0F);
+        frame_puts(frame, y, x + 2, items[i].label, 0x0F);
+        frame_put(frame, y, x + width - 1, (char)0xB3, 0x0F);
+    }
+    int y = 2 + n;
+    frame_put(frame, y, x, (char)0xC0, 0x0F);
+    frame_fill(frame, y, x + 1, width - 2, (char)0xC4, 0x0F);
+    frame_put(frame, y, x + width - 1, (char)0xD9, 0x0F);
 }
 
-// Fallback when SYS_PRESENT_FRAME is unavailable (present_frame() == -1,
-// e.g. a kernel built before the syscall landed): the previous batched
-// ANSI differential emit against g_Shadow, one write per frame.
-static void emit_ansi_fallback(ScreenCell frame[25][80], int viewTop)
+// Emit the whole frame via the text-mode shadow diff (fallback when
+// present_frame() is unavailable).
+static void emit_ansi_fallback(ScreenCell frame[25][80])
 {
-    // Text cursor placement target.
-    int curScreenRow = VIEW_TOP + (g_CurRow - viewTop);
-    int curScreenCol = WIN_X0 + 2 + g_CurCol;
-    int cursorVisible = (!g_ShellDead && curScreenRow >= VIEW_TOP && curScreenRow <= VIEW_BOT &&
-                         curScreenCol >= WIN_X0 + 2 && curScreenCol < SB_X);
-
     unsigned char curAttr = 0xFF;
     int lastRow = -1, lastCol = -1;
     for (int y = 0; y < 25; y++)
@@ -608,13 +1481,6 @@ static void emit_ansi_fallback(ScreenCell frame[25][80], int viewTop)
             lastCol = x + 1;
         }
     }
-
-    // Always place cursor at the logical position (or park it) so the
-    // hardware cursor matches the terminal state.
-    if (cursorVisible)
-        out_cup(curScreenRow, curScreenCol);
-    else
-        out_cup(24, 79);
     out_str("\x1b[0m");
     out_flush();
 
@@ -626,44 +1492,52 @@ static void emit_ansi_fallback(ScreenCell frame[25][80], int viewTop)
 
 static void draw(void)
 {
-    int scrollBefore = g_ScrollBack;
-    clamp_scroll();
-    if (g_ScrollBack != scrollBefore)
-        g_Damage.dirty_scroll = 1;
+    compose_desktop(g_Frame);
 
-    if (!g_FrameValid)
-        damage_all();
-    if (!damage_any())
-        return;
+    // Windows back to front.
+    for (int z = 0; z < g_NextZ; z++)
+        for (int a = 0; a < NUM_APPS; a++)
+            if (g_Win[a].open && !g_Win[a].minimized && g_Win[a].z == z)
+                compose_window(g_Frame, a);
 
-    int viewTop = g_TermLines - VIEW_ROWS - g_ScrollBack;
-    if (viewTop < 0)
-        viewTop = 0;
+    compose_menubar(g_Frame);
+    compose_taskbar(g_Frame);
+    compose_menu_dropdown(g_Frame);
 
-    if (g_Damage.dirty_chrome)
+    // Mouse pointer (text-mode arrow) on top of everything. It is part of
+    // the composed frame, so it is repainted only when it moves.
+    if (g_MouseX >= 0 && g_MouseX < 80 && g_MouseY >= 0 && g_MouseY < 25)
+        frame_put(g_Frame, g_MouseY, g_MouseX, (char)0x10, 0x0E);
+
+    // Cursor: terminal caret or Manta prompt position.
+    int cursorVisible = 0, cursorRow = 0, cursorCol = 0;
+    if (g_Focus == APP_MANTA && g_Win[APP_MANTA].open && !g_Win[APP_MANTA].minimized &&
+        g_MantaPrompt != MP_NONE && g_MantaPrompt != MP_DELETE)
     {
-        compose_chrome(g_Frame);
-        // Chrome overwrites the viewport/scrollbar/status interiors; their
-        // layers must be recomposed on top of it.
-        g_Damage.dirty_terminal = 1;
-        g_Damage.dirty_scroll = 1;
-        g_Damage.dirty_status = 1;
+        AppWindow* w = &g_Win[APP_MANTA];
+        int labelLen = g_MantaPrompt == MP_NEWDIR ? (int)strlen("New folder: ")
+                      : g_MantaPrompt == MP_RENAME ? (int)strlen("Rename to: ")
+                      : (int)strlen("Go to: ");
+        cursorVisible = 1;
+        cursorRow = w->y + w->h - 2;
+        cursorCol = w->x + 2 + labelLen + g_MantaInputLen;
     }
-    if (g_Damage.dirty_terminal || g_Damage.dirty_scroll)
+    else if ((g_Focus == APP_MICO || g_Focus == APP_SHELL) &&
+             g_Win[g_Focus].open && !g_Win[g_Focus].minimized)
     {
-        compose_terminal(g_Frame, viewTop);
-        // Thumb size/position depend on both line count and scroll offset,
-        // so terminal output (which may grow the scrollback) moves it too.
-        compose_scrollbar(g_Frame);
+        AppWindow* w = &g_Win[g_Focus];
+        Term* t = term_for(g_Focus);
+        int rows = term_view_rows(g_Focus);
+        int viewTop = term_view_top(t, rows);
+        int r = t->curRow - viewTop;
+        int c = t->curCol;
+        if (r >= 0 && r < rows && c >= 0 && c < TERM_W)
+        {
+            cursorVisible = 1;
+            cursorRow = w->y + 1 + r;
+            cursorCol = w->x + 1 + c;
+        }
     }
-    if (g_Damage.dirty_status)
-        compose_status(g_Frame);
-
-    // Text cursor: logical cell when the cursor row is in the viewport.
-    int curScreenRow = VIEW_TOP + (g_CurRow - viewTop);
-    int curScreenCol = WIN_X0 + 2 + g_CurCol;
-    int cursorVisible = (!g_ShellDead && curScreenRow >= VIEW_TOP && curScreenRow <= VIEW_BOT &&
-                         curScreenCol >= WIN_X0 + 2 && curScreenCol < SB_X);
 
     // Pack the composed grid into the text-cell frame (char | attr<<8).
     for (int y = 0; y < 25; y++)
@@ -671,13 +1545,13 @@ static void draw(void)
             g_SysFrame.cells[y * 80 + x] = (unsigned short)(
                 (unsigned char)(g_Frame[y][x].ch ? g_Frame[y][x].ch : ' ') |
                 ((unsigned short)g_Frame[y][x].attr << 8));
-    g_SysFrame.cursor_x = cursorVisible ? curScreenCol : 0;
-    g_SysFrame.cursor_y = cursorVisible ? curScreenRow : 0;
+    g_SysFrame.cursor_x = cursorVisible ? cursorCol : 0;
+    g_SysFrame.cursor_y = cursorVisible ? cursorRow : 0;
     g_SysFrame.cursor_visible = cursorVisible;
 
-    // Graphics mode: render the grid as pixels via the kernel font
-    // (2x scale = 16x32 px per cell on 1280x720). The VGA text buffer is
-    // kept in sync too (cheap) so debuggers and smoke tests can read it.
+    // Graphics mode: render the grid as pixels via the kernel font (2x scale
+    // = 16x32 px per cell on 1280x720). The VGA text buffer is kept in sync
+    // too (cheap) so debuggers and smoke tests can read it.
     if (g_FbMode && !g_FbTextUnavailable)
     {
         SyscallFbText t;
@@ -685,17 +1559,14 @@ static void draw(void)
         t.cols = 80;
         t.rows = SCREEN_ROWS;
         t.scale = 2;
-        t.cursor_x = curScreenCol;
-        t.cursor_y = curScreenRow;
+        t.cursor_x = cursorCol;
+        t.cursor_y = cursorRow;
         t.cursor_visible = cursorVisible;
 
-        int rc = fb_text(&t);
-        if (rc == 0)
+        if (fb_text(&t) == 0)
         {
             if (!g_PresentUnavailable && present_frame(&g_SysFrame) < 0)
                 g_PresentUnavailable = 1;
-            damage_clear();
-            g_FrameValid = 1;
             return;
         }
         g_FbTextUnavailable = 1; // fall back to the text-mode presenter
@@ -703,102 +1574,623 @@ static void draw(void)
 
     if (!g_PresentUnavailable)
     {
-        int rc = present_frame(&g_SysFrame);
-        if (rc >= 0)
+        if (present_frame(&g_SysFrame) >= 0)
         {
-            // Keep the ANSI shadow in sync so a later fallback diffs
-            // against the last frame actually shown.
             for (int y = 0; y < 25; y++)
                 for (int x = 0; x < 80; x++)
                     g_Shadow[y][x] = g_Frame[y][x];
             g_ShadowValid = 1;
-            damage_clear();
-            g_FrameValid = 1;
             return;
         }
-        if (rc == -1)
-            g_PresentUnavailable = 1; // absent syscall: stop retrying it
+        g_PresentUnavailable = 1;
     }
 
-    emit_ansi_fallback(g_Frame, viewTop);
-    damage_clear();
-    g_FrameValid = 1;
+    emit_ansi_fallback(g_Frame);
 }
 
-// --- shell child management ---
-
-static int start_shell(void)
+// ---------------------------------------------------------------------------
+// Input handling
+// ---------------------------------------------------------------------------
+static void manta_move(int delta)
 {
-    int inPipe[2];
-    int outPipe[2];
-    if (pipe(inPipe) != 0 || pipe(outPipe) != 0)
-        return -1;
+    g_MantaSel += delta;
+    manta_clamp();
+}
 
-    int savedIn = dup(0);
-    int savedOut = dup(1);
-    int savedErr = dup(2); // stderr is routed to the terminal as well
-    if (savedIn < 0 || savedOut < 0)
+static void manta_start_prompt(int kind, const char* initial)
+{
+    g_MantaPrompt = kind;
+    snprintf(g_MantaInput, sizeof(g_MantaInput), "%s", initial ? initial : "");
+    g_MantaInputLen = (int)strlen(g_MantaInput);
+}
+
+// Copy a regular file (non-blocking reads on the RazOS VFS).
+static int copy_file(const char* from, const char* to)
+{
+    int in = open(from);
+    if (in < 0)
+        return -1;
+    int out = open_flags(to, O_WRONLY | O_CREAT | O_TRUNC);
+    if (out < 0)
     {
-        // Without saved copies we cannot restore our own stdin/stdout after
-        // dup2'ing the pipes over them; fail instead of silently leaving
-        // fd 0/1 pointing at a pipe (typing would appear completely dead).
-        if (savedIn >= 0) close(savedIn);
-        if (savedOut >= 0) close(savedOut);
-        close(inPipe[0]); close(inPipe[1]);
-        close(outPipe[0]); close(outPipe[1]);
+        close(in);
         return -1;
     }
-    // Mark the pair as the terminal session before dup2/spawn so the shell
-    // inherits slave ends with the viewport size (best-effort: the session
-    // still works over plain pipes if marking fails).
-    (void)terminal_session(inPipe[1], outPipe[0], TERM_W, VIEW_ROWS);
+    char buf[512];
+    int n, rc = 0;
+    while ((n = read(in, buf, sizeof(buf))) > 0)
+    {
+        int done = 0;
+        while (done < n)
+        {
+            int w = write(out, buf + done, (size_t)(n - done));
+            if (w <= 0) { rc = -1; break; }
+            done += w;
+        }
+        if (rc != 0)
+            break;
+    }
+    close(in);
+    close(out);
+    return rc;
+}
 
-    dup2(inPipe[0], 0);
-    dup2(outPipe[1], 1);
-    if (savedErr >= 0)
-        dup2(outPipe[1], 2); // children's stderr shows up in the terminal too
-    // The slave ends now live on fd 0/1; close the originals before spawn
-    // so the child does not inherit redundant open fds (the inherited
-    // table is only 16 entries and shell children need room to dup/pipe).
-    close(inPipe[0]);
-    close(outPipe[1]);
+static void manta_copy_selected(int cut)
+{
+    MantaEntry* e = manta_selected();
+    if (!e)
+        return;
+    manta_child_path(g_MantaClip, sizeof(g_MantaClip), e->name);
+    g_MantaClipCut = cut;
+    char msg[96];
+    snprintf(msg, sizeof(msg), "%s %s (v to paste)", cut ? "Cut" : "Copied", e->name);
+    manta_set_msg(msg);
+}
 
-    char* argv[2];
-    argv[0] = "shell";
-    argv[1] = (char*)0;
-    int pid = spawn("/bin/shell.elf", argv, (char* const*)0);
+static void manta_paste(void)
+{
+    if (!g_MantaClip[0])
+    {
+        manta_set_msg("Clipboard is empty (c copy / x cut)");
+        return;
+    }
+    const char* base = g_MantaClip;
+    for (const char* p = g_MantaClip; *p; p++)
+        if (*p == '/')
+            base = p + 1;
 
-    if (savedIn >= 0) { dup2(savedIn, 0); close(savedIn); }
-    if (savedOut >= 0) { dup2(savedOut, 1); close(savedOut); }
-    if (savedErr >= 0) { dup2(savedErr, 2); close(savedErr); }
-    close(inPipe[0]);
-    close(outPipe[1]);
+    char dest[192];
+    manta_child_path(dest, sizeof(dest), base);
+    if (strcmp(dest, g_MantaClip) == 0)
+    {
+        manta_set_msg("Source and destination are the same");
+        return;
+    }
 
-    if (pid < 0)
-        return -1;
+    if (g_MantaClipCut)
+    {
+        if (rename(g_MantaClip, dest) == 0)
+        {
+            manta_set_msg("Moved");
+            g_MantaClip[0] = '\0';
+        }
+        else
+        {
+            manta_set_msg("Move failed");
+        }
+    }
+    else
+    {
+        manta_set_msg(copy_file(g_MantaClip, dest) == 0 ? "Copied" : "Copy failed");
+    }
+    manta_load(g_MantaPath);
+}
 
-    g_InWrite = inPipe[1];
-    g_OutRead = outPipe[0];
-    g_ShellPid = pid;
-    g_ShellDead = 0;
-    g_Damage.dirty_status = 1; // "Starting shell..." -> running help text
+// Delete moves the entry to /.trash so 'u' can restore it. Falls back to a
+// permanent delete when the move fails (e.g. the VFS cannot rename it).
+static void manta_delete_selected(void)
+{
+    MantaEntry* e = manta_selected();
+    if (!e)
+        return;
+    char path[160];
+    manta_child_path(path, sizeof(path), e->name);
+
+    (void)mkdir("/.trash"); // already exists is fine
+    char dest[192];
+    snprintf(dest, sizeof(dest), "/.trash/%s", e->name);
+    for (int i = 1; i < 100; i++)
+    {
+        SyscallStat st;
+        if (stat(dest, &st) != 0)
+            break;
+        snprintf(dest, sizeof(dest), "/.trash/%s.%d", e->name, i);
+    }
+
+    if (rename(path, dest) == 0)
+    {
+        snprintf(g_MantaTrashFrom, sizeof(g_MantaTrashFrom), "%s", path);
+        snprintf(g_MantaTrashTo, sizeof(g_MantaTrashTo), "%s", dest);
+        g_MantaTrashValid = 1;
+        manta_set_msg("Moved to trash (u to undo)");
+    }
+    else
+    {
+        int rc = e->isDir ? rmdir(path) : unlink(path);
+        manta_set_msg(rc == 0 ? "Deleted permanently" : "Delete failed");
+    }
+    manta_load(g_MantaPath);
+}
+
+static void manta_undo_trash(void)
+{
+    if (!g_MantaTrashValid)
+    {
+        manta_set_msg("Nothing to undo");
+        return;
+    }
+    if (rename(g_MantaTrashTo, g_MantaTrashFrom) == 0)
+    {
+        manta_set_msg("Restored from trash");
+        g_MantaTrashValid = 0;
+    }
+    else
+    {
+        manta_set_msg("Restore failed");
+    }
+    manta_load(g_MantaPath);
+}
+
+static void manta_prompt_commit(void)
+{
+    int kind = g_MantaPrompt;
+    g_MantaPrompt = MP_NONE;
+
+    if (kind == MP_FILTER)
+    {
+        // An empty filter clears it.
+        snprintf(g_MantaFilter, sizeof(g_MantaFilter), "%s", g_MantaInput);
+        manta_load(g_MantaPath);
+        return;
+    }
+
+    if (g_MantaInputLen == 0)
+        return;
+
+    if (kind == MP_NEWDIR)
+    {
+        char path[160];
+        manta_child_path(path, sizeof(path), g_MantaInput);
+        manta_set_msg(mkdir(path) == 0 ? "Folder created" : "mkdir failed");
+        manta_load(g_MantaPath);
+    }
+    else if (kind == MP_RENAME)
+    {
+        MantaEntry* e = manta_selected();
+        if (e)
+        {
+            char from[160], to[160];
+            manta_child_path(from, sizeof(from), e->name);
+            manta_child_path(to, sizeof(to), g_MantaInput);
+            manta_set_msg(rename(from, to) == 0 ? "Renamed" : "Rename failed");
+        }
+        manta_load(g_MantaPath);
+    }
+    else if (kind == MP_GOTO)
+    {
+        if (g_MantaInput[0] == '/')
+            manta_load(g_MantaInput);
+        else
+        {
+            char path[192];
+            snprintf(path, sizeof(path), "%s/%s", g_MantaPath, g_MantaInput);
+            manta_load(path);
+        }
+    }
+}
+
+static void manta_open_selected(void)
+{
+    MantaEntry* e = manta_selected();
+    if (!e)
+        return;
+
+    char path[160];
+    manta_child_path(path, sizeof(path), e->name);
+
+    if (e->isDir)
+    {
+        manta_load(path);
+        return;
+    }
+    if (has_suffix(path, ".elf"))
+    {
+        char cmd[192];
+        snprintf(cmd, sizeof(cmd), "run %s", path);
+        win_focus(APP_SHELL);
+        manta_write_shell(cmd);
+        return;
+    }
+    // Text files (and anything else) open in the Mico app.
+    mico_launch(path);
+    win_open(APP_MICO);
+}
+
+static void manta_key(int ch)
+{
+    if (g_MantaPrompt == MP_DELETE)
+    {
+        if (ch == 'y' || ch == 'Y')
+        {
+            g_MantaPrompt = MP_NONE;
+            manta_delete_selected();
+        }
+        else if (ch == 'n' || ch == 'N' || ch == 0x1B)
+        {
+            g_MantaPrompt = MP_NONE;
+            manta_set_msg("Delete cancelled");
+        }
+        return;
+    }
+    if (g_MantaPrompt != MP_NONE)
+    {
+        if (ch == 0x1B)
+        {
+            g_MantaPrompt = MP_NONE;
+            manta_set_msg("Cancelled");
+        }
+        else if (ch == '\n' || ch == '\r')
+        {
+            manta_prompt_commit();
+        }
+        else if (ch == '\b' || ch == 0x7F)
+        {
+            if (g_MantaInputLen > 0)
+                g_MantaInput[--g_MantaInputLen] = '\0';
+        }
+        else if (ch >= 32 && ch < 127 && g_MantaInputLen < (int)sizeof(g_MantaInput) - 1)
+        {
+            g_MantaInput[g_MantaInputLen++] = (char)ch;
+            g_MantaInput[g_MantaInputLen] = '\0';
+        }
+        return;
+    }
+
+    switch (ch)
+    {
+        case 0x81: case 'k': manta_move(-1); break;
+        case 0x82: case 'j': manta_move(1); break;
+        case 0x87: manta_move(-manta_rows()); break;
+        case 0x88: manta_move(manta_rows()); break;
+        case 0x85: manta_move(-g_MantaSel); break;
+        case 0x86: manta_move(g_MantaCount - 1 - g_MantaSel); break;
+        case '\n': case '\r': case 'o': case 0x83: manta_open_selected(); break;
+        case '\b': case 0x84: case 'h': {
+            char parent[160];
+            manta_parent_path(parent, sizeof(parent));
+            manta_load(parent);
+            break;
+        }
+        case 'g': manta_start_prompt(MP_GOTO, "/"); break;
+        case '/': manta_start_prompt(MP_FILTER, g_MantaFilter); break;
+        case 's':
+            g_MantaSort = (g_MantaSort + 1) % 4;
+            manta_load(g_MantaPath);
+            break;
+        case 'c': manta_copy_selected(0); break;
+        case 'x': manta_copy_selected(1); break;
+        case 'v': manta_paste(); break;
+        case 'u': manta_undo_trash(); break;
+        case 'n': manta_start_prompt(MP_NEWDIR, ""); break;
+        case 'r': {
+            MantaEntry* e = manta_selected();
+            if (e)
+                manta_start_prompt(MP_RENAME, e->name);
+            break;
+        }
+        case 'd': case 0x89: {
+            MantaEntry* e = manta_selected();
+            if (e)
+            {
+                char msg[96];
+                snprintf(msg, sizeof(msg), "Delete %s%s? (y/n)", e->name, e->isDir ? "/" : "");
+                manta_set_msg(msg);
+                g_MantaPrompt = MP_DELETE;
+            }
+            break;
+        }
+        case '\t':
+            focus_cycle(1);
+            break;
+        default:
+            break;
+    }
+}
+
+static void manta_click(int row, int col)
+{
+    AppWindow* w = &g_Win[APP_MANTA];
+    int ix = w->x + 1, iy = w->y + 1, iw = w->w - 2, ih = w->h - 2;
+    int listTop = iy + 1;
+    int rows = ih - 2;
+    int sideW = 15;
+    int sepX = ix + sideW;
+    int listX = sepX + 2;
+    int listX1 = ix + iw - 1;
+
+    // Sidebar.
+    if (col >= ix && col < sepX && row >= listTop && row < listTop + 12)
+    {
+        int rel = row - listTop;
+        if (rel >= 1 && rel <= MANTA_PLACE_COUNT)
+        {
+            int idx = rel - 1;
+            g_MantaSideSel = idx;
+            manta_load(g_MantaPlacePaths[idx]);
+        }
+        return;
+    }
+    // File list.
+    if (col >= listX && col <= listX1 && row >= listTop && row < listTop + rows)
+    {
+        int idx = g_MantaTop + (row - listTop);
+        if (idx >= 0 && idx < g_MantaCount)
+        {
+            if (idx == g_MantaSel)
+                manta_open_selected();
+            else
+                g_MantaSel = idx;
+        }
+    }
+}
+
+static int icon_at(int mx, int my)
+{
+    for (int i = 0; i < 3; i++)
+    {
+        int row = 2 + i * 3;
+        if (my >= row && my <= row + 1 && mx >= 2 && mx <= 12)
+            return i;
+    }
+    return -1;
+}
+
+static void taskbar_click(int x)
+{
+    int app = -1;
+    if (x >= DOCK_MANTA_X0 && x <= DOCK_MANTA_X1) app = APP_MANTA;
+    else if (x >= DOCK_MICO_X0 && x <= DOCK_MICO_X1) app = APP_MICO;
+    else if (x >= DOCK_TERM_X0 && x <= DOCK_TERM_X1) app = APP_SHELL;
+    if (app < 0)
+        return;
+
+    if (!g_Win[app].open)
+        win_open(app);
+    else if (g_Win[app].minimized)
+        win_focus(app);
+    else if (g_Focus == app)
+        win_minimize(app);
+    else
+        win_focus(app);
+}
+
+static int menubar_click(int x)
+{
+    for (int i = 0; i < g_MenuTitleCount; i++)
+    {
+        int len = (int)strlen(g_MenuDefs[i].title);
+        if (x >= g_MenuTitleX[i] && x < g_MenuTitleX[i] + len)
+        {
+            g_MenuOpen = (g_MenuOpen == i) ? -1 : i;
+            g_MenuX = g_MenuTitleX[i];
+            return 1;
+        }
+    }
     return 0;
 }
 
-static void stop_shell(void)
+static int menu_dropdown_click(int x, int y)
 {
-    if (g_ShellPid > 0 && !g_ShellDead)
+    if (g_MenuOpen < 0 || g_MenuDefs == 0)
+        return 0;
+    const MenuItem* items = g_MenuDefs[g_MenuOpen].items;
+    int n = 0, width = 0;
+    for (; items[n].label; n++)
     {
-        kill(g_ShellPid, SIGTERM);
-        int st = 0;
-        waitpid(g_ShellPid, &st, 0);
-        g_ShellDead = 1;
-        g_ShellStatus = st;
+        int len = (int)strlen(items[n].label);
+        if (len > width)
+            width = len;
     }
-    if (g_InWrite >= 0) { close(g_InWrite); g_InWrite = -1; }
-    if (g_OutRead >= 0) { close(g_OutRead); g_OutRead = -1; }
+    width += 4;
+    int mx = g_MenuX;
+    if (mx + width > 80)
+        mx = 80 - width;
+
+    if (x >= mx && x < mx + width && y >= 2 && y < 2 + n)
+    {
+        int idx = y - 2;
+        g_MenuOpen = -1;
+        menu_action(items[idx].action);
+        return 1;
+    }
+    // Click outside closes the dropdown.
+    g_MenuOpen = -1;
+    return 0;
 }
 
+static void mouse_press(int mx, int my)
+{
+    if (g_MenuOpen >= 0 && menu_dropdown_click(mx, my))
+        return;
+
+    if (my == MENUBAR_Y)
+    {
+        if (g_MenuOpen < 0)
+            (void)menubar_click(mx);
+        return;
+    }
+    if (my == TASKBAR_Y)
+    {
+        taskbar_click(mx);
+        return;
+    }
+
+    int app = window_at(mx, my);
+    if (app >= 0)
+    {
+        AppWindow* w = &g_Win[app];
+        win_focus(app);
+
+        if (my == w->y) // title bar
+        {
+            if (mx == w->x + 2)
+                win_close(app);
+            else if (mx == w->x + 4)
+                win_minimize(app);
+            else if (mx == w->x + 6)
+                win_maximize(app);
+            else if (mx >= w->x + w->w - 4 && mx <= w->x + w->w - 2)
+                win_close(app);
+            else
+            {
+                g_DragApp = app;
+                g_DragDX = mx - w->x;
+                g_DragDY = my - w->y;
+            }
+            return;
+        }
+
+        // Content.
+        if (app == APP_MANTA)
+            manta_click(my, mx);
+        else if (mx == w->x + w->w - 2) // scrollbar column
+            g_DragScroll = app;
+        return;
+    }
+
+    // Desktop.
+    int icon = icon_at(mx, my);
+    if (icon >= 0)
+    {
+        g_DesktopSel = icon;
+        win_open(icon);
+        return;
+    }
+    g_Focus = -1; // click on the wallpaper: unfocus
+    g_DesktopSel = -1;
+}
+
+static void mouse_move(int mx, int my)
+{
+    if (g_DragApp >= 0)
+    {
+        AppWindow* w = &g_Win[g_DragApp];
+        int nx = mx - g_DragDX;
+        int ny = my - g_DragDY;
+        if (nx < 0) nx = 0;
+        if (nx > SCREEN_W - w->w) nx = SCREEN_W - w->w;
+        if (ny < DESK_TOP) ny = DESK_TOP;
+        if (ny > DESK_BOT - 1) ny = DESK_BOT - 1;
+        w->x = nx;
+        w->y = ny;
+        w->maximized = 0;
+        return;
+    }
+    if (g_DragScroll >= 0)
+    {
+        AppWindow* w = &g_Win[g_DragScroll];
+        Term* t = term_for(g_DragScroll);
+        int rows = term_view_rows(g_DragScroll);
+        int rel = my - (w->y + 1);
+        if (rel < 0) rel = 0;
+        if (rel > rows - 1) rel = rows - 1;
+        int ms = term_max_scroll(t, rows);
+        t->scrollBack = ms - (ms > 0 ? (rel * ms) / (rows > 1 ? rows - 1 : 1) : 0);
+        term_clamp_scroll(t, rows);
+    }
+}
+
+static void mouse_release(void)
+{
+    g_DragApp = -1;
+    g_DragScroll = -1;
+}
+
+static void keyboard_input(unsigned char ch, int* pquit)
+{
+    if (ch == 0x11) // Ctrl+Q quits the desktop
+    {
+        *pquit = 1;
+        return;
+    }
+
+    // Alt+Tab / Alt+Shift+Tab app switching (sentinel from the keyboard
+    // driver) works everywhere, including inside terminal apps.
+    if (ch == 0x90)
+    {
+        focus_cycle(1);
+        return;
+    }
+    if (ch == 0x91)
+    {
+        focus_cycle(-1);
+        return;
+    }
+
+    if (g_MenuOpen >= 0 && ch == 0x1B)
+    {
+        g_MenuOpen = -1;
+        return;
+    }
+
+    if (g_Focus == APP_MANTA)
+    {
+        manta_key(ch);
+        return;
+    }
+    if (g_Focus < 0)
+    {
+        // Desktop: navigate the app icons with arrows / j k, open with Enter.
+        switch (ch)
+        {
+            case 0x81: case 'k':
+                g_DesktopSel = g_DesktopSel <= 0 ? 2 : g_DesktopSel - 1;
+                break;
+            case 0x82: case 'j':
+                g_DesktopSel = (g_DesktopSel + 1) % 3;
+                break;
+            case '\n': case '\r':
+                if (g_DesktopSel >= 0)
+                    win_open(g_DesktopSel);
+                break;
+            case '\t':
+                focus_cycle(1);
+                break;
+            default:
+                break;
+        }
+        return;
+    }
+
+    if (ch == 0x88 || ch == 0x87) // PgDn/PgUp: scroll the focused terminal
+    {
+        Term* t = term_for(g_Focus);
+        int rows = term_view_rows(g_Focus);
+        t->scrollBack += (ch == 0x87) ? rows : -rows;
+        term_clamp_scroll(t, rows);
+        return;
+    }
+    if (ch == 0x8A || ch == 0x8B)
+        return; // wheel sentinel: SYS_MOUSE delivers the real delta
+
+    int fd = g_Focus == APP_MICO ? g_MicoIn : g_ShellIn;
+    if (fd >= 0)
+        (void)write_raw(fd, &ch, 1);
+}
+
+// ---------------------------------------------------------------------------
+// Main
+// ---------------------------------------------------------------------------
 int main(int argc, char** argv, char** envp)
 {
     (void)argc; (void)argv; (void)envp;
@@ -813,24 +2205,24 @@ int main(int argc, char** argv, char** envp)
             g_FbMode = 1;
     }
 
-    term_clear_all();
+    term_clear(&g_ShellTerm);
+    term_clear(&g_MicoTerm);
+    win_init();
+    manta_load("/");
 
-    // Draw immediately so the screen transitions to the GUI at boot; the
-    // (slow, interrupts-masked) shell spawn happens between the two draws.
+    // The Terminal is open at boot so the desktop is usable immediately.
+    win_open(APP_SHELL);
     draw();
 
     if (start_shell() != 0)
     {
         const char* msg = "gui: failed to start /bin/shell.elf\n";
-        term_feed(msg, (int)strlen(msg));
+        term_feed(&g_ShellTerm, msg, (int)strlen(msg));
         g_ShellDead = 1;
-        g_Damage.dirty_status = 1;
     }
 
-    int dragging = 0;
     int prevButtons = 0;
     int quit = 0;
-    int pendCh = -1; // keystroke waiting for pipe space (shell not draining)
 
     draw();
 
@@ -838,208 +2230,114 @@ int main(int argc, char** argv, char** envp)
     {
         int activity = 0;
 
-        // 1) Keyboard first: drain every pending byte so typing is never
-        //    starved by mouse/pipe redraws. Forward to the shell except
-        //    GUI control keys (Ctrl+Q, PgUp/PgDn viewport scroll).
-        //    Forwarding uses write_raw with a pending-byte retry so a full
-        //    pipe (shell busy elsewhere) can never stall the GUI loop.
+        // 1) Keyboard: route to the focused app (or the desktop).
         for (;;)
         {
-            if (pendCh >= 0)
-            {
-                unsigned char pb = (unsigned char)pendCh;
-                int w = write_raw(g_InWrite, &pb, 1);
-                if (w == 1)
-                {
-                    pendCh = -1;
-                    activity = 1;
-                }
-                else if (w == -11)
-                {
-                    break; // pipe full: retry next iteration
-                }
-                else
-                {
-                    // Pipe broken (shell exited): drop pending byte, stop forwarding.
-                    pendCh = -1;
-                    g_ShellDead = 1;
-                    g_Damage.dirty_status = 1;
-                }
-            }
-
             unsigned char ch = 0;
             int nk = read_raw(FD_STDIN, &ch, 1);
             if (nk != 1)
                 break;
-
-            if (ch == 0x11) // Ctrl+Q quits the GUI
-            {
-                quit = 1;
+            keyboard_input(ch, &quit);
+            activity = 1;
+            if (quit)
                 break;
-            }
-            else if (ch == 0x88) // PgDn sentinel: scroll viewport
-            {
-                int oldScroll = g_ScrollBack;
-                g_ScrollBack -= VIEW_ROWS;
-                clamp_scroll();
-                if (g_ScrollBack != oldScroll)
-                {
-                    g_Damage.dirty_scroll = 1;
-                    activity = 1;
-                }
-            }
-            else if (ch == 0x87) // PgUp sentinel
-            {
-                int oldScroll = g_ScrollBack;
-                g_ScrollBack += VIEW_ROWS;
-                clamp_scroll();
-                if (g_ScrollBack != oldScroll)
-                {
-                    g_Damage.dirty_scroll = 1;
-                    activity = 1;
-                }
-            }
-            else if (ch == 0x8A || ch == 0x8B)
-            {
-                // Wheel sentinel injected into keyboard ring by mouse driver.
-                // SYS_MOUSE already delivers wheel deltas to the GUI; swallowing
-                // here prevents double-scroll and keeps wheel from moving shell
-                // history while the user is scrolling the GUI viewport.
-            }
-            else if (!g_ShellDead && g_InWrite >= 0)
-            {
-                int w = write_raw(g_InWrite, &ch, 1);
-                if (w == 1)
-                    activity = 1;
-                else if (w == -11)
-                    pendCh = ch; // pipe full: retry next iteration
-            }
         }
         if (quit)
             break;
 
-        // 2) Drain all pending shell output.
-        if (!g_ShellDead && g_OutRead >= 0)
+        // 2) Shell output.
+        if (!g_ShellDead && g_ShellOut >= 0)
         {
             char buf[256];
             int n;
-            while ((n = read_raw(g_OutRead, buf, sizeof(buf))) > 0)
+            while ((n = read_raw(g_ShellOut, buf, sizeof(buf))) > 0)
             {
-                term_feed(buf, n);
+                term_feed(&g_ShellTerm, buf, n);
                 activity = 1;
             }
             if (n == 0)
             {
-                // EOF: shell exited and closed its stdout.
                 int st = 0;
                 if (waitpid(g_ShellPid, &st, WNOHANG) == g_ShellPid)
-                    g_ShellStatus = st;
+                    (void)st;
                 g_ShellDead = 1;
-                g_Damage.dirty_status = 1;
-                close(g_OutRead);
-                g_OutRead = -1;
-                activity = 1;
-            }
-        }
-        else if (!g_ShellDead)
-        {
-            int st = 0;
-            if (waitpid(g_ShellPid, &st, WNOHANG) == g_ShellPid)
-            {
-                g_ShellDead = 1;
-                g_ShellStatus = st;
-                g_Damage.dirty_status = 1;
+                close(g_ShellOut);
+                g_ShellOut = -1;
                 activity = 1;
             }
         }
 
-        // 3) Drain pending mouse events from the unified input queue
-        //    (latest position wins; button transitions and wheel deltas
-        //    applied per event). KEY events are drained and ignored here:
-        //    keyboard bytes still arrive via the stdin path above, which
-        //    forwards them to the shell. SYS_MOUSE remains for fbtest,
-        //    which the kernel gates to the framebuffer owner.
+        // 3) Mico output (ends the app on EOF).
+        if (!g_MicoDead && g_MicoOut >= 0)
+        {
+            char buf[256];
+            int n;
+            while ((n = read_raw(g_MicoOut, buf, sizeof(buf))) > 0)
+            {
+                term_feed(&g_MicoTerm, buf, n);
+                activity = 1;
+            }
+            if (n == 0)
+            {
+                mico_session_end();
+                activity = 1;
+            }
+        }
+
+        // 4) Mouse events from the unified input queue.
         int mouseMoved = 0;
         InputEvent ev;
         while (input_next(&ev) > 0)
         {
             if (ev.type != INPUT_EVENT_MOUSE)
                 continue;
-            // Position authority is the kernel's absolute cell position
-            // (ev.x/ev.y, accumulated there from raw counts with clamping).
-            // Re-deriving position from deltas in the GUI duplicated that
-            // scaling and drifted from it (highlight offset, scrollbar
-            // hit-test misses at the edges).
-            int newX = ev.x;
-            int newY = ev.y;
-            if (newX < 0) newX = 0;
-            if (newX > 79) newX = 79;
-            if (newY < 0) newY = 0;
-            if (newY > 24) newY = 24;
-            if (newX != g_MouseX || newY != g_MouseY)
+            int mx = ev.x;
+            int my = ev.y;
+            if (mx < 0) mx = 0;
+            if (mx > 79) mx = 79;
+            if (my < 0) my = 0;
+            if (my > 24) my = 24;
+            if (mx != g_MouseX || my != g_MouseY)
             {
-                g_MouseX = newX;
-                g_MouseY = newY;
-                mouseMoved = 1; // tracked for hit-testing; no visual pointer in text mode
+                g_MouseX = mx;
+                g_MouseY = my;
+                mouseMoved = 1;
+                mouse_move(mx, my);
             }
 
             if (ev.wheel != 0)
             {
-                // wheel up (+): view older lines; wheel down (-): newer lines
-                int oldScroll = g_ScrollBack;
-                g_ScrollBack += ev.wheel * 3;
-                clamp_scroll();
-                if (g_ScrollBack != oldScroll)
+                if (g_Focus == APP_MANTA)
                 {
-                    g_Damage.dirty_scroll = 1;
-                    activity = 1;
+                    int rows = manta_rows();
+                    g_MantaTop -= ev.wheel * 3;
+                    if (g_MantaTop < 0) g_MantaTop = 0;
+                    int maxTop = g_MantaCount - rows;
+                    if (maxTop < 0) maxTop = 0;
+                    if (g_MantaTop > maxTop) g_MantaTop = maxTop;
                 }
+                else if (g_Focus >= 0)
+                {
+                    Term* t = term_for(g_Focus);
+                    int rows = term_view_rows(g_Focus);
+                    t->scrollBack += ev.wheel * 3;
+                    term_clamp_scroll(t, rows);
+                }
+                activity = 1;
             }
 
-            // Edge detection: ev.pressed (new) is authoritative when set;
-            // fall back to the prevButtons edge when it is 0 (older kernel
-            // or a plain move event while the button is held).
+            // Edge detection: ev.pressed is authoritative when set; fall back
+            // to the prevButtons edge for moves while the button is held.
             int pressed = (ev.pressed & 1) || ((ev.buttons & 1) && !(prevButtons & 1));
             if (pressed)
             {
-                if (g_MouseY == WIN_TOP && g_MouseX >= CLOSE_X0 && g_MouseX <= CLOSE_X1)
-                    quit = 1;
-                else if (g_MouseX >= SB_X - 2 && g_MouseX <= SB_X + 2 &&
-                         g_MouseY >= VIEW_TOP && g_MouseY <= VIEW_BOT)
-                {
-                    dragging = 1;
-                    activity = 1;
-                }
-            }
-
-            if (dragging && ((ev.released & 1) || !(ev.buttons & 1)))
-            {
-                dragging = 0;
+                mouse_press(mx, my);
                 activity = 1;
             }
-            else if (dragging)
-            {
-                int oldScroll = g_ScrollBack;
-                int ms = max_scroll_back();
-                int trackH = VIEW_ROWS;
-                int rel = g_MouseY - VIEW_TOP;
-                if (rel < 0) rel = 0;
-                if (rel > trackH - 1) rel = trackH - 1;
-                g_ScrollBack = ms - (ms > 0 ? (rel * ms) / (trackH - 1) : 0);
-                clamp_scroll();
-                if (g_ScrollBack != oldScroll)
-                {
-                    g_Damage.dirty_scroll = 1;
-                    activity = 1;
-                }
-            }
-
+            if ((ev.released & 1) || !(ev.buttons & 1))
+                mouse_release();
             prevButtons = ev.buttons;
-            if (quit)
-                break;
         }
-        if (quit)
-            break;
 
         if (activity || mouseMoved)
             draw();
@@ -1048,6 +2346,8 @@ int main(int argc, char** argv, char** envp)
     }
 
     stop_shell();
+    if (!g_MicoDead && g_MicoPid > 0)
+        kill(g_MicoPid, SIGTERM);
     if (g_FbMode)
         fb_enable(FB_MODE_OFF); // restore the text console
     printf("\x1b[0m\x1b[H");

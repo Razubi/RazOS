@@ -140,27 +140,14 @@ void mem_init(BootParams* bootParams)
     if (maxAddr > PAGING_IDENTITY_SIZE)
         maxAddr = PAGING_IDENTITY_SIZE;
 
-    // If the bootloader gave us a memory map, lower the ceiling to the top of
-    // usable RAM so we never hand out frames that don't exist.
-    if (bootParams != NULL)
-    {
-        for (int i = 0; i < bootParams->Memory.RegionCount; i++)
-        {
-            MemoryRegion* r = &bootParams->Memory.Regions[i];
-            // E820 type 1 = usable RAM.
-            if (r->Type == 1)
-            {
-                uint64_t end = r->Begin + r->Length;
-                if (end > (uint64_t)g_HeapStart &&
-                    end <= (uint64_t)PAGING_IDENTITY_SIZE)
-                {
-                    uint32_t end32 = (uint32_t)end;
-                    if (end32 > maxAddr)
-                        maxAddr = end32;
-                }
-            }
-        }
-    }
+    // NOTE: do not raise the ceiling to the top of usable RAM. The PMM
+    // only reserves frames below 16 MiB, and heap growth maps frames
+    // without reserving them in the PMM; growing the heap past 16 MiB
+    // would let the PMM hand the same frames out as user pages. The
+    // 16 MiB cap above is the safe ceiling (the memory map can only
+    // lower it via PAGING_IDENTITY_SIZE, already applied). heap_grow()
+    // must stay below this ceiling.
+    (void)bootParams;
 
     g_HeapMax = maxAddr;
 

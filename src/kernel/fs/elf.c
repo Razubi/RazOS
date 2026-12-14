@@ -92,8 +92,14 @@ int elf_load(const char* path, uint32_t* entryOut, uint32_t* pageDirOut)
         return -1;
     }
 
-    uint32_t phdrSize = header->ProgramHeaderTableEntrySize * header->ProgramHeaderTableEntryCount;
-    if (header->ProgramHeaderTablePosition + phdrSize > fileSize)
+    // Overflow-safe program-header validation: entry size must match the
+    // struct, count bounded, and the whole table must fit in the file.
+    if (header->ProgramHeaderTableEntrySize != sizeof(ELFProgramHeader) ||
+        header->ProgramHeaderTableEntryCount == 0 ||
+        header->ProgramHeaderTableEntryCount > 256 ||
+        header->ProgramHeaderTablePosition > fileSize ||
+        (uint64_t)header->ProgramHeaderTableEntryCount * sizeof(ELFProgramHeader) >
+            (uint64_t)(fileSize - header->ProgramHeaderTablePosition))
     {
         log_err(MODULE, "%s: invalid program headers", path);
         kfree(image);
@@ -107,16 +113,27 @@ int elf_load(const char* path, uint32_t* entryOut, uint32_t* pageDirOut)
         return -1;
     }
 
+    int anyLoad = 0;
+    int entryInLoad = 0;
     for (uint32_t i = 0; i < header->ProgramHeaderTableEntryCount; i++)
     {
         ELFProgramHeader* phdr = (ELFProgramHeader*)(image + header->ProgramHeaderTablePosition +
                                                      i * header->ProgramHeaderTableEntrySize);
         if (phdr->Type != ELF_PROGRAM_TYPE_LOAD)
             continue;
+        if (phdr->MemorySize == 0)
+            continue;
+        anyLoad = 1;
 
         uint32_t mapSize = phdr->MemorySize;
-        if (phdr->FileSize > mapSize) mapSize = phdr->FileSize;
-        if (phdr->Offset + phdr->FileSize > fileSize || phdr->Offset + phdr->FileSize < phdr->Offset)
+        if (phdr->FileSize > mapSize)
+        {
+            log_err(MODULE, "%s: segment filesz exceeds memsz", path);
+            paging_destroy_address_space(dir);
+            kfree(image);
+            return -1;
+        }
+        if (phdr->Offset > fileSize || phdr->FileSize > fileSize - phdr->Offset)
         {
             log_err(MODULE, "%s: segment outside file", path);
             paging_destroy_address_space(dir);
@@ -131,6 +148,37 @@ int elf_load(const char* path, uint32_t* entryOut, uint32_t* pageDirOut)
             paging_destroy_address_space(dir);
             kfree(image);
             return -1;
+        }
+
+        // Reject page-range overlap with earlier LOAD segments (shared
+        // pages would be re-zeroed/remapped, leaking frames and losing
+        // the first segment's bytes) and with the user stack region
+        // (stack VA 0x4400f000..0x44010000 plus guard page, scheduler.c).
+        {
+            uint32_t thisLo = phdr->VirtualAddress & PAGE_MASK;
+            uint32_t thisHi = (uint32_t)(((uint64_t)phdr->VirtualAddress + mapSize + PAGE_SIZE - 1) & PAGE_MASK);
+            int bad = (thisLo < 0x44010000u && thisHi > 0x4400e000u);
+            for (uint32_t j = 0; j < i && !bad; j++)
+            {
+                ELFProgramHeader* prev = (ELFProgramHeader*)(image + header->ProgramHeaderTablePosition +
+                                                             j * header->ProgramHeaderTableEntrySize);
+                if (prev->Type != ELF_PROGRAM_TYPE_LOAD || prev->MemorySize == 0)
+                    continue;
+                uint32_t plo = prev->VirtualAddress & PAGE_MASK;
+                uint32_t phi = (uint32_t)(((uint64_t)prev->VirtualAddress + prev->MemorySize + PAGE_SIZE - 1) & PAGE_MASK);
+                if (thisLo < phi && plo < thisHi)
+                    bad = 1;
+            }
+            if (bad)
+            {
+                log_err(MODULE, "%s: segment overlaps prior segment or user stack", path);
+                paging_destroy_address_space(dir);
+                kfree(image);
+                return -1;
+            }
+            if (header->ProgramEntryPosition >= phdr->VirtualAddress &&
+                (uint64_t)header->ProgramEntryPosition < (uint64_t)phdr->VirtualAddress + phdr->MemorySize)
+                entryInLoad = 1;
         }
 
         uint32_t segStart = phdr->VirtualAddress & PAGE_MASK;
@@ -166,6 +214,14 @@ int elf_load(const char* path, uint32_t* entryOut, uint32_t* pageDirOut)
                 return -1;
             }
         }
+    }
+
+    if (!anyLoad || !entryInLoad)
+    {
+        log_err(MODULE, "%s: no LOAD segments or entry outside loads", path);
+        paging_destroy_address_space(dir);
+        kfree(image);
+        return -1;
     }
 
     uint32_t entry = header->ProgramEntryPosition;

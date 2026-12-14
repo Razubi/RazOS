@@ -28,7 +28,12 @@ char* getenv(const char* name)
 static int wrap_err(int r)
 {
     if (r < 0)
-        errno = EIO;
+    {
+        // Kernel results use the negative-errno convention (-1..-255);
+        // anything else is an anomaly and maps to EIO.
+        int e = -r;
+        errno = (e >= 1 && e <= 255) ? e : EIO;
+    }
     return r;
 }
 
@@ -168,7 +173,7 @@ uint32_t get_ticks(void)
 
 int open(const char* path)
 {
-    return syscall2(SYS_OPEN, (int)(uintptr_t)path, O_RDONLY);
+    return wrap_err(syscall2(SYS_OPEN, (int)(uintptr_t)path, O_RDONLY));
 }
 
 int open_flags(const char* path, int flags)

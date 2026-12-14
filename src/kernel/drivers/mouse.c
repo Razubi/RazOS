@@ -132,6 +132,11 @@ static int mouse_send(uint8_t byte)
 
 static void mouse_process_packet(void)
 {
+    // Overflow bits (6=X, 7=Y): motion exceeded the encodable range and
+    // the delta bytes are unreliable (wrap modulo 256). Drop the packet
+    // rather than injecting a bogus wrapped delta.
+    if (g_Packet[0] & 0xC0)
+        return;
     int dx = (int)g_Packet[1] - ((g_Packet[0] & 0x10) ? 256 : 0);
     int dyMouse = (int)g_Packet[2] - ((g_Packet[0] & 0x20) ? 256 : 0);
     int dyScreen = -dyMouse; // PS/2 reports up as positive

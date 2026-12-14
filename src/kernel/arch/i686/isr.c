@@ -801,6 +801,14 @@ void __attribute__((cdecl)) i686_Syscall_Handler(Registers* regs)
         {
             SyscallSigFrame kf;
             if (copy_from_user(&kf, (const void*)(uintptr_t)arg1, sizeof(kf)) != 0) { regs->eax = (uint32_t)-1; break; }
+            // Never let userland install privilege-sensitive flags (IOPL
+            // would grant ring-3 port I/O) or a non-user code/stack frame.
+            if (kf.eip < 0x40000000u || kf.eip >= 0xC0000000u ||
+                kf.esp < 0x40000000u || kf.esp > 0xC0000000u)
+            {
+                regs->eax = (uint32_t)-1;
+                break;
+            }
             regs->eax = kf.eax;
             regs->ebx = kf.ebx;
             regs->ecx = kf.ecx;
@@ -810,7 +818,7 @@ void __attribute__((cdecl)) i686_Syscall_Handler(Registers* regs)
             regs->ebp = kf.ebp;
             regs->esp = kf.esp;
             regs->eip = kf.eip;
-            regs->eflags = kf.eflags | 0x200;
+            regs->eflags = (kf.eflags & ~0x3000u) | 0x200u;
             break;
         }
 
@@ -975,7 +983,8 @@ void __attribute__((cdecl)) i686_Syscall_Handler(Registers* regs)
             SyscallFbBlit kb;
             if (copy_from_user(&kb, (const void*)(uintptr_t)arg1, sizeof(kb)) != 0)
             { regs->eax = (uint32_t)-1; break; }
-            if (kb.w <= 0 || kb.h <= 0 || kb.w > 4096 || kb.h > 4096 || kb.pixels == NULL)
+            if (kb.w <= 0 || kb.h <= 0 || kb.w > 4096 || kb.h > 4096 || kb.pixels == NULL ||
+                kb.x < -8192 || kb.x > 8192 || kb.y < -8192 || kb.y > 8192)
             { regs->eax = (uint32_t)-1; break; }
             uint32_t pixelsBytes = (uint32_t)kb.w * (uint32_t)kb.h * 4u;
             if (!user_range_ok(kb.pixels, pixelsBytes))
@@ -1012,9 +1021,14 @@ void __attribute__((cdecl)) i686_Syscall_Handler(Registers* regs)
             SyscallFbText t;
             if (copy_from_user(&t, (const void*)(uintptr_t)arg1, sizeof(t)) != 0)
             { regs->eax = (uint32_t)-1; break; }
-            int total = t.cols * t.rows;
-            if (t.cells == NULL || t.cols <= 0 || t.rows <= 0 || t.cols > 256 ||
-                total <= 0 || total > (int)(sizeof(kcells) / sizeof(kcells[0])) ||
+            // Validate dimensions individually + product in 64-bit before
+            // multiplying: cols*rows in 32-bit signed can wrap past the cap.
+            int total = (t.cols > 0 && t.rows > 0 &&
+                         t.cols <= 256 && t.rows <= 256 &&
+                         (int64_t)t.cols * (int64_t)t.rows <= 2048)
+                            ? t.cols * t.rows : 0;
+            if (t.cells == NULL || total <= 0 ||
+                total > (int)(sizeof(kcells) / sizeof(kcells[0])) ||
                 !user_range_ok(t.cells, (uint32_t)total * 2u) ||
                 copy_from_user(kcells, t.cells, (uint32_t)total * 2u) != 0)
             { regs->eax = (uint32_t)-1; break; }

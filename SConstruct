@@ -3,11 +3,64 @@ import subprocess
 from SCons.Variables import *
 from SCons.Environment import *
 from SCons.Node import *
+from SCons.Script import Exit
 from build_scripts.phony_targets import PhonyTargets
 from build_scripts.utility import ParseSize, RemoveSuffix
 from build_scripts.nasm_scanner import RegisterNasmScanner
 
 RegisterNasmScanner()
+
+#
+# ***  Windows: delegate the whole build to WSL ***
+#
+# A native Windows build cannot work: the i686-elf cross toolchain and QEMU
+# are Linux binaries, and SCons' default MSVC link tool rejects the .elf
+# targets ("An executable should have exactly one target with the suffix:
+# .exe"). So on win32 we rerun the build inside WSL through
+# scripts/build_linux.sh (which rsyncs the tree to a Linux filesystem,
+# builds there and copies build/ back) and propagate its exit status.
+# Set RAZOS_NATIVE_BUILD=1 to opt out.
+import os as _os
+import sys as _sys
+import shlex as _shlex
+
+if _sys.platform == 'win32' and not _os.environ.get('RAZOS_NATIVE_BUILD'):
+    def _pick_wsl_distro():
+        explicit = _os.environ.get('RAZOS_WSL_DISTRO')
+        if explicit:
+            return explicit
+        try:
+            raw = subprocess.run(['wsl', '-l', '-q'], capture_output=True,
+                                 check=True).stdout
+            names = [n.strip() for n in
+                     raw.decode('utf-16-le', 'replace').splitlines() if n.strip()]
+        except (OSError, subprocess.CalledProcessError):
+            return None
+        # docker-desktop has no build tools; skip it and prefer a distro
+        # that actually has scons and rsync installed.
+        names = [n for n in names if n.lower() != 'docker-desktop']
+        for name in names:
+            probe = subprocess.run(
+                ['wsl', '-d', name, '--', 'bash', '-c',
+                 'command -v scons >/dev/null && command -v rsync >/dev/null'],
+                capture_output=True)
+            if probe.returncode == 0:
+                return name
+        return names[0] if names else None
+
+    _distro = _pick_wsl_distro()
+    if _distro is None:
+        print('error: no WSL distribution found. RazOS must be built with the')
+        print('       Linux cross toolchain; install WSL and run:')
+        print('           ./scripts/build_linux.sh <scons args>')
+        Exit(1)
+
+    _args = ' '.join(_shlex.quote(a) for a in _sys.argv[1:])
+    _cmd = 'cd "$(wslpath -a %s)" && ./scripts/build_linux.sh %s' % (
+        _shlex.quote(str(Path('.').resolve())), _args)
+    print('razos: delegating build to WSL (%s): build_linux.sh %s'
+          % (_distro, _args))
+    Exit(subprocess.run(['wsl', '-d', _distro, '--', 'bash', '-c', _cmd]).returncode)
 
 VARS = Variables('build_scripts/config.py', ARGUMENTS)
 VARS.AddVariables(

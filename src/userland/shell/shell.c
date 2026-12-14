@@ -967,6 +967,7 @@ static int run_line(const char* line) {
 
     Pipeline pipes[MAX_PIPES];
     int npipes = 0;
+    int overflow = 0; // pipeline/stage capacity exhausted: refuse to run
     Pipeline* cur = &pipes[0];
     memset(cur, 0, sizeof(*cur));
     cur->connector = 0;
@@ -978,27 +979,32 @@ static int run_line(const char* line) {
         if (t->isOp && strcmp(t->text, ";") == 0) {
             st->argv[st->argc] = 0;
             if (npipes < MAX_PIPES - 1) { npipes++; cur = &pipes[npipes]; memset(cur, 0, sizeof(*cur)); cur->stageCount = 1; cur->connector = 0; st = &cur->stages[0]; }
+            else overflow = 1;
             continue;
         }
         if (t->isOp && strcmp(t->text, "&&") == 0) {
             st->argv[st->argc] = 0;
             if (npipes < MAX_PIPES - 1) { npipes++; cur = &pipes[npipes]; memset(cur, 0, sizeof(*cur)); cur->stageCount = 1; cur->connector = 1; st = &cur->stages[0]; }
+            else overflow = 1;
             continue;
         }
         if (t->isOp && strcmp(t->text, "||") == 0) {
             st->argv[st->argc] = 0;
             if (npipes < MAX_PIPES - 1) { npipes++; cur = &pipes[npipes]; memset(cur, 0, sizeof(*cur)); cur->stageCount = 1; cur->connector = 2; st = &cur->stages[0]; }
+            else overflow = 1;
             continue;
         }
         if (t->isOp && strcmp(t->text, "&") == 0) {
             cur->background = 1;
             st->argv[st->argc] = 0;
             if (npipes < MAX_PIPES - 1) { npipes++; cur = &pipes[npipes]; memset(cur, 0, sizeof(*cur)); cur->stageCount = 1; cur->connector = 0; st = &cur->stages[0]; }
+            else overflow = 1;
             continue;
         }
         if (t->isOp && strcmp(t->text, "|") == 0) {
             st->argv[st->argc] = 0;
             if (cur->stageCount < MAX_STAGES) { cur->stageCount++; st = &cur->stages[cur->stageCount - 1]; }
+            else overflow = 1;
             continue;
         }
         if (t->isOp && (strcmp(t->text, ">") == 0 || strcmp(t->text, ">>") == 0)) {
@@ -1010,12 +1016,19 @@ static int run_line(const char* line) {
             if (i + 1 < ntok && !toks[i+1].isOp) st->inPath = toks[++i].text;
             continue;
         }
-        if (st->argc < MAX_ARGS) {
+        if (!overflow && st->argc < MAX_ARGS) {
             st->argv[st->argc++] = t->text;
             st->argv[st->argc] = 0;
         }
     }
     st->argv[st->argc] = 0;
+
+    if (overflow)
+    {
+        puts("shell: command line too long (too many pipelines/stages)");
+        g_LastStatus = 2;
+        return 2;
+    }
 
     int status = g_LastStatus;
     for (int p = 0; p <= npipes; p++) {
@@ -1086,7 +1099,10 @@ static int read_line_editor(const char* prompt, char* buf, int bufSize) {
                 int up = (c == KEY_UP || c == KEY_WHEEL_UP);
                 if (up && histPos > 0) {
                     if (histPos == g_HistCount)
+                    {
                         strncpy(saved, buf, sizeof(saved) - 1);
+                        saved[sizeof(saved) - 1] = '\0';
+                    }
                     histPos--;
                     strncpy(buf, g_History[histPos], (size_t)bufSize - 1);
                     buf[bufSize - 1] = '\0';
@@ -1162,8 +1178,10 @@ static int read_line_editor(const char* prompt, char* buf, int bufSize) {
             }
             if (nmatch == 1) {
                 int mlen = (int)strlen(matches[0]);
-                int need = start + mlen + (matchIsDir ? 1 : 0);
-                if (need < bufSize - 1) {
+                // Account for the retained suffix after the cursor: the
+                // replaced prefix is `plen` chars, the rest shifts right.
+                int newLen = len - plen + mlen + (matchIsDir ? 1 : 0);
+                if (newLen < bufSize) {
                     memmove(buf + start + mlen + (matchIsDir?1:0), buf + cursor, (size_t)(len - cursor + 1));
                     memcpy(buf + start, matches[0], (size_t)mlen);
                     if (matchIsDir) buf[start + mlen] = '/';

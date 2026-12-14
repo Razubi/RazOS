@@ -148,7 +148,7 @@ class Monitor:
 
     def __init__(self, port):
         self.sock = self._connect(port)
-        self.sock.settimeout(0.5)
+        self.sock.settimeout(5)
         self._drain()
 
     @staticmethod
@@ -598,13 +598,35 @@ class VM:
 # shared scenario steps
 # --------------------------------------------------------------------------
 
+def _prompt_ready(lines):
+    txt = screen_text(lines)
+    return (any("$" in line for line in lines)
+            and ("RazOS shell" in txt or "RazOS GUI" in txt
+                 or "RazOS Terminal" in txt))
+
+
 def boot_to_shell(vm, results, scen):
-    """Wait for the GUI shell prompt; record a check. Returns lines/None."""
+    """Wait for the GUI shell prompt; record a check. Returns lines/None.
+
+    The desktop now boots into the Manta file manager; if no prompt is
+    visible, dock-click the Terminal app (cells x=24..33, bottom row) via
+    QMP relative motion (pointer starts at (40,12); fb scaling is
+    16x32 px/cell) and wait again.
+    """
     try:
-        lines = vm.monitor.wait_for(
-            lambda l: any("$" in line for line in l)
-            and ("RazOS shell" in screen_text(l) or "RazOS GUI" in screen_text(l)),
-            BOOT_TIMEOUT, "shell prompt")
+        lines = vm.monitor.wait_for(_prompt_ready, BOOT_TIMEOUT, "shell prompt")
+        results.add(scen, "boot to shell prompt", True)
+        return lines
+    except Exception:
+        pass
+    try:
+        qmp = vm.connect_qmp()
+        qmp.rel_move(dx=-192, dy=288)  # (40,12) -> (28,21) dock Term button
+        time.sleep(0.3)
+        qmp.btn("left", True)
+        time.sleep(0.2)
+        qmp.btn("left", False)
+        lines = vm.monitor.wait_for(_prompt_ready, 15, "shell prompt after dock click")
         results.add(scen, "boot to shell prompt", True)
         return lines
     except Exception as e:
@@ -650,7 +672,7 @@ def scenario_wheel(results):
     tmp = Path(tempfile.mkdtemp(prefix="razos-regress-wheel-"))
     debugcon = tmp / "debugcon.log"
     try:
-        with VM(use_vnc=True, debugcon_path=debugcon) as vm:
+        with VM(use_vnc=True, use_qmp=True, debugcon_path=debugcon) as vm:
             if boot_to_shell(vm, results, scen) is None:
                 return
             vnc = vm.connect_vnc()
@@ -707,19 +729,46 @@ def scenario_drag(results):
             top0 = viewport_top(lines)
             qmp = vm.connect_qmp()
 
-            # Pointer starts at cell (40,12). The GUI runs in framebuffer
-            # mode where the kernel scales 16px/cell X and 32px/cell Y, so
-            # +576x/-64y lands on the scrollbar track at x=76 (SB_X in
-            # gui.c), y=10; drag dy=-320 takes it to the track top (y=0).
+            # Ensure Terminal window is focused/front.
+            qmp.btn("left", True); time.sleep(0.1); qmp.btn("left", False)
+            time.sleep(0.3)
+
+            # Reset pointer to (0,0) then move to absolute target.
+            # Kernel fb mouse scale is 16 px/cell X, 32 px/cell Y.
+            def move_to(tx, ty, cur):
+                dx = (tx - cur[0]) * 16
+                dy = (ty - cur[1]) * 32
+                err = None
+                for axis, total in (("x", dx), ("y", dy)):
+                    step = 240 if total > 0 else -240
+                    remaining = total
+                    while remaining != 0:
+                        chunk = step if abs(remaining) >= 240 else remaining
+                        if axis == "x":
+                            err = qmp.rel_move(dx=chunk, dy=0)
+                        else:
+                            err = qmp.rel_move(dx=0, dy=chunk)
+                        if err is not None:
+                            return err, cur
+                        remaining -= chunk
+                        time.sleep(0.08)
+                cur[0], cur[1] = tx, ty
+                return None, cur
+
             err = None
-            for chunk in (240, 240, 96):
-                err = qmp.rel_move(dx=chunk, dy=0)
-                if err is not None:
-                    break
-                time.sleep(0.15)
-            if err is None:
-                time.sleep(0.2)
-                err = qmp.rel_move(dx=0, dy=-64)
+            for _ in range(8):
+                err = qmp.rel_move(dx=-240, dy=0)
+                if err: break
+            for _ in range(6):
+                err = qmp.rel_move(dx=0, dy=-240)
+                if err: break
+            cur = [0, 0]
+            if err is not None:
+                results.add(scen, "QMP rel-axis move to scrollbar", False, err)
+                return
+
+            # Terminal window: x=16,y=2,w=59,h=14 => scrollbar x=73, rows y=3..14.
+            err, cur = move_to(73, 9, cur)
             if err is not None:
                 results.add(scen, "QMP rel-axis move to scrollbar", False, err)
                 return
@@ -728,30 +777,21 @@ def scenario_drag(results):
 
             err = qmp.btn("left", True)
             if err is not None:
-                results.add(scen, "QMP left-button down (scrollbar grab)",
-                            False, err)
+                results.add(scen, "QMP left-button down (scrollbar grab)", False, err)
                 return
             results.add(scen, "QMP left-button down (scrollbar grab)", True)
             time.sleep(0.2)
 
-            err = None
-            for chunk in (-160, -160):
-                err = qmp.rel_move(dx=0, dy=chunk)
-                if err is not None:
-                    break
-                time.sleep(0.15)
+            err, cur = move_to(73, 3, cur)
             if err is None:
                 time.sleep(0.2)
                 err = qmp.btn("left", False)
             if err is not None:
-                results.add(scen, "scrollbar drag to top + button up", False,
-                            err)
+                results.add(scen, "scrollbar drag to top + button up", False, err)
                 return
             results.add(scen, "scrollbar drag to top + button up", True)
 
             def at_banner(_top, ls):
-                # Layout moved in the framebuffer desktop (banner is near
-                # the top of the window, row varies); search all rows.
                 return "RazOS shell" in "\n".join(ls)
 
             ok, top = wait_top(vm, at_banner)
@@ -901,7 +941,7 @@ def scenario_usb(results):
 def scenario_pty(results):
     scen = "pty"
     try:
-        with VM() as vm:
+        with VM(use_qmp=True) as vm:
             if boot_to_shell(vm, results, scen) is None:
                 return
             vm.monitor.send_keys("ptytest\n")

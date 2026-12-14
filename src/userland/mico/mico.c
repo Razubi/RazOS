@@ -582,6 +582,7 @@ static int load_file(const char* path)
     int line = 0;
     int col = 0;
     int truncated = 0;
+    int lastChar = 0;
     char buf[256];
     int n;
     while ((n = read(fd, buf, sizeof(buf))) > 0)
@@ -591,6 +592,7 @@ static int load_file(const char* path)
             unsigned char c = (unsigned char)buf[i];
             if (c == '\r')
                 continue;
+            lastChar = c;
             if (c == '\n')
             {
                 if (line + 1 < MAX_LINES)
@@ -641,12 +643,11 @@ static int load_file(const char* path)
     g_LineCount = line + 1;
     if (g_LineCount < 1)
         g_LineCount = 1;
-    // A trailing newline produces a final empty line, which matches editor
-    // behavior closely enough; drop the phantom last line if the file was
-    // empty or ended exactly at a newline and that line is empty AND the
-    // previous line was intentionally last... simpler: if the file ended with
-    // '\n', g_LineCount includes one trailing empty line (vim shows it too as
-    // cursor can sit there). Keep it.
+    // A trailing newline only terminates the last line; it does not add
+    // a phantom empty line after it (otherwise every load/save cycle
+    // grows the file by a blank line).
+    if (line > 0 && g_Lines[line][0] == '\0' && lastChar == '\n')
+        g_LineCount = line;
 
     g_CurLine = 0;
     g_CurCol = 0;
@@ -1803,12 +1804,17 @@ int main(int argc, char** argv, char** envp)
                 quit = handle_normal_key(key);
                 break;
             case MODE_INSERT:
-                // Snapshot once per inserted char (see insert path): push here
-                // for printable/tab handled inside would double-push; instead
-                // snapshot in insert for backspace/newline/delete already, and
-                // for printable chars snapshot here before handling.
+                // Snapshot before printable/tab insertion, but only when
+                // the insertion can actually succeed: rejected keystrokes
+                // at the line-length limit must not evict real undo
+                // levels or clear redo history.
                 if ((key >= 32 && key <= 126) || key == '\t')
-                    push_undo();
+                {
+                    int len = line_len(g_CurLine);
+                    int need = (key == '\t') ? (TAB_STOP - (g_CurCol % TAB_STOP)) : 1;
+                    if (len + need <= MAX_COLS)
+                        push_undo();
+                }
                 handle_insert_key(key);
                 break;
             case MODE_COMMAND:

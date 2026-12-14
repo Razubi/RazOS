@@ -47,6 +47,7 @@ typedef struct
     int session_pid;         // slave pid, 0 = unknown
     uint8_t linebuf[256];
     int linelen;
+    int deliverOff;          // canonical bytes already pushed to slave ring
     int eof_pending;         // Ctrl+D on empty line: next slave read = 0
     int line_overflow_logged;
 } VFS_PipeObj;
@@ -197,6 +198,12 @@ void VFS_InheritFds(int parentSlot, int childSlot)
     memset(child, 0, sizeof(g_Tables[childSlot]));
     for (int i = 0; i < VFS_MAX_FDS; i++)
     {
+        // Terminal-session master ends belong to the parent (GUI) only:
+        // inheriting them would let the child hold its own stdin's write
+        // end (breaking EOF) and impersonate the master. Skip them.
+        if (parent[i].kind == VFS_KIND_PIPE &&
+            parent[i].terminal_side == VFS_TERM_SIDE_MASTER)
+            continue;
         child[i] = parent[i];
         vfs_retain_entry(&child[i]);
     }
@@ -353,7 +360,8 @@ static VFS_PipeObj* vfs_terminal_peer(VFS_PipeObj* p)
 }
 
 // Best-effort bounded push into a pipe ring: stops on would-block/error.
-static void vfs_pipe_push_best_effort(VFS_PipeObj* p, const uint8_t* data, size_t size)
+// Returns the number of bytes actually pushed (may be < size when full).
+static size_t vfs_pipe_push_best_effort(VFS_PipeObj* p, const uint8_t* data, size_t size)
 {
     size_t off = 0;
     while (off < size)
@@ -363,6 +371,7 @@ static void vfs_pipe_push_best_effort(VFS_PipeObj* p, const uint8_t* data, size_
             break;
         off += (size_t)r;
     }
+    return off;
 }
 
 static void vfs_terminal_echo(VFS_PipeObj* inPipe, const uint8_t* data, size_t size)
@@ -389,11 +398,13 @@ static void vfs_terminal_record_slave_pid(VFS_PipeObj* p, int pipe_write_end)
         peer->session_pid = pid;
 }
 
-// Run one master-written byte through the discipline. Returns nothing:
-// bytes are echoed, buffered, delivered, or consumed by signal handling.
-// Consumed-for-write accounting is the caller's (master write always
-// reports the full input size).
-static void vfs_terminal_discipline_byte(VFS_PipeObj* inPipe, uint8_t b)
+// Run one master-written byte through the discipline. Returns 1 when the
+// byte was consumed (echoed/buffered/delivered/signaled), 0 when delivery
+// to the slave ring could not complete (ring full): the caller reports a
+// short write and the un-consumed byte is retried later. Canonical line
+// bytes already pushed are tracked in deliverOff so a retry never
+// duplicates the partial line.
+static int vfs_terminal_discipline_byte(VFS_PipeObj* inPipe, uint8_t b)
 {
     uint32_t flags = inPipe->termios_flags;
     int canon = (flags & ICANON) != 0;
@@ -404,6 +415,7 @@ static void vfs_terminal_discipline_byte(VFS_PipeObj* inPipe, uint8_t b)
     if (b == 0x03 && (flags & TISIG))
     {
         inPipe->linelen = 0;
+        inPipe->deliverOff = 0;
         inPipe->line_overflow_logged = 0;
         if (echo)
             vfs_terminal_echo(inPipe, (const uint8_t*)"^C\n", 3);
@@ -416,31 +428,48 @@ static void vfs_terminal_discipline_byte(VFS_PipeObj* inPipe, uint8_t b)
         {
             log_warn(MODULE, "PTY Ctrl+C dropped: slave pid unknown");
         }
-        return;
+        return 1;
     }
 
     if (!canon)
     {
-        // Raw delivery (current behavior) plus optional echo.
-        vfs_pipe_push_best_effort(inPipe, &b, 1);
+        // Raw delivery plus optional echo; unconsumed when the ring is full.
+        if (vfs_pipe_push_best_effort(inPipe, &b, 1) < 1)
+            return 0;
         if (echo)
             vfs_terminal_echo(inPipe, &b, 1);
-        return;
+        return 1;
     }
 
     // Canonical mode: gate delivery until end-of-line.
     if (b == '\n')
     {
+        // Deliver any not-yet-pushed line bytes, then the newline. On a
+        // partial push, keep state so the caller's retry completes the
+        // line without duplicating the already-pushed prefix. A pending
+        // Ctrl+D EOF is NOT cancelled by later input.
+        while (inPipe->deliverOff < inPipe->linelen)
+        {
+            size_t pushed = vfs_pipe_push_best_effort(
+                inPipe, inPipe->linebuf + inPipe->deliverOff,
+                (size_t)(inPipe->linelen - inPipe->deliverOff));
+            inPipe->deliverOff += (int)pushed;
+            if ((int)pushed == 0)
+                return 0;
+        }
+        if (vfs_pipe_push_best_effort(inPipe, &b, 1) < 1)
+            return 0;
         if (echo)
             vfs_terminal_echo(inPipe, &b, 1);
-        vfs_pipe_push_best_effort(inPipe, inPipe->linebuf, (size_t)inPipe->linelen);
-        vfs_pipe_push_best_effort(inPipe, &b, 1);
         inPipe->eof_pending = 0;
         inPipe->linelen = 0;
+        inPipe->deliverOff = 0;
         inPipe->line_overflow_logged = 0;
     }
     else if (b == 0x08 || b == 0x7F)
     {
+        if (inPipe->deliverOff > 0)
+            return 0; // mid-delivery retry state: only '\n' may proceed
         if (inPipe->linelen > 0)
         {
             inPipe->linelen--;
@@ -450,11 +479,17 @@ static void vfs_terminal_discipline_byte(VFS_PipeObj* inPipe, uint8_t b)
     }
     else if (b == 0x04) // Ctrl+D: deliver buffered line, or EOF if empty
     {
-        if (inPipe->linelen > 0)
+        if (inPipe->linelen > inPipe->deliverOff)
         {
-            vfs_pipe_push_best_effort(inPipe, inPipe->linebuf, (size_t)inPipe->linelen);
+            size_t pushed = vfs_pipe_push_best_effort(
+                inPipe, inPipe->linebuf + inPipe->deliverOff,
+                (size_t)(inPipe->linelen - inPipe->deliverOff));
+            inPipe->deliverOff += (int)pushed;
+            if (inPipe->deliverOff < inPipe->linelen)
+                return 0;
             inPipe->eof_pending = 0;
             inPipe->linelen = 0;
+            inPipe->deliverOff = 0;
             inPipe->line_overflow_logged = 0;
         }
         else
@@ -464,6 +499,8 @@ static void vfs_terminal_discipline_byte(VFS_PipeObj* inPipe, uint8_t b)
     }
     else
     {
+        if (inPipe->deliverOff > 0)
+            return 0; // mid-delivery retry state: only '\n' may proceed
         if (inPipe->linelen < (int)sizeof(inPipe->linebuf))
         {
             inPipe->linebuf[inPipe->linelen++] = b;
@@ -477,6 +514,7 @@ static void vfs_terminal_discipline_byte(VFS_PipeObj* inPipe, uint8_t b)
         if (echo)
             vfs_terminal_echo(inPipe, &b, 1);
     }
+    return 1;
 }
 
 // --- read/write dispatch ---
@@ -522,9 +560,16 @@ int VFS_Write(fd_t file, uint8_t* data, size_t size)
         // raw passthrough, unchanged behavior).
         if (p->in_use && p->is_terminal && p->term_input && p->termios_flags != 0)
         {
+            size_t consumed = 0;
             for (size_t i = 0; i < size; i++)
-                vfs_terminal_discipline_byte(p, data[i]);
-            return (int)size;
+            {
+                if (!vfs_terminal_discipline_byte(p, data[i]))
+                    break;
+                consumed++;
+            }
+            if (consumed == 0 && size > 0)
+                return -11; // slave ring full: caller retries (EAGAIN)
+            return (int)consumed;
         }
         return vfs_pipe_write(p, data, size);
     }
@@ -792,6 +837,7 @@ int VFS_MarkTerminalSession(fd_t master_write_fd, fd_t master_read_fd,
         both[i]->termios_flags = 0; // raw: ICANON/TECHO/TISIG clear
         both[i]->session_pid = 0;
         both[i]->linelen = 0;
+        both[i]->deliverOff = 0;
         both[i]->eof_pending = 0;
         both[i]->line_overflow_logged = 0;
     }

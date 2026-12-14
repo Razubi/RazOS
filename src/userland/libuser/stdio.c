@@ -49,7 +49,12 @@ static int fmt_flush_chunk(FmtOut* out)
     if (out->buf != NULL || out->fd < 0 || out->chunkLen == 0)
         return 0;
     if (write_all(out->fd, out->chunk, out->chunkLen) < 0)
+    {
+        // Drop the failed chunk: leaving chunkLen full would make the
+        // next fmt_putc write past the staging array.
+        out->chunkLen = 0;
         return -1;
+    }
     out->written += out->chunkLen;
     out->chunkLen = 0;
     return 0;
@@ -142,6 +147,82 @@ static size_t fmt_i64_buf(char* tmp, size_t tmpSize, int64_t value)
     return fmt_u64_buf(tmp, tmpSize, (uint64_t)value, 10);
 }
 
+// Emit a pre-rendered integer (tmp = optional '-' + digits) honoring
+// width, left-justify, zero padding (sign-aware), and precision
+// (minimum digit count; value 0 with precision 0 prints no digits).
+static void fmt_emit_number(FmtOut* out, const char* tmp, size_t len, int64_t sval,
+                            int isSigned, int width, int left, char pad,
+                            int prec, int hasPrec)
+{
+    int neg = isSigned && len > 0 && tmp[0] == '-';
+    const char* digits = neg ? tmp + 1 : tmp;
+    size_t dlen = neg ? len - 1 : len;
+    if (hasPrec && sval == 0 && prec == 0)
+    {
+        dlen = 0;
+        neg = 0;
+    }
+    if (hasPrec && pad == '0')
+        pad = ' '; // C: 0 flag ignored when precision is given for integers
+    size_t effDigits = dlen;
+    if (hasPrec && prec > 0 && (size_t)prec > effDigits)
+        effDigits = (size_t)prec;
+    size_t total = effDigits + (neg ? 1 : 0);
+    int padCount = width > (int)total ? width - (int)total : 0;
+
+    if (!left && pad == '0')
+    {
+        if (neg)
+            fmt_putc(out, '-');
+        fmt_pad(out, '0', padCount);
+    }
+    else if (!left)
+    {
+        fmt_pad(out, ' ', padCount);
+    }
+    if (neg && !(!left && pad == '0'))
+        fmt_putc(out, '-');
+    if (hasPrec && effDigits > dlen)
+        fmt_pad(out, '0', (int)(effDigits - dlen));
+    for (size_t i = 0; i < dlen; i++)
+        fmt_putc(out, digits[i]);
+    if (left)
+        fmt_pad(out, ' ', padCount);
+}
+
+// Minimal %f rendering (also used for %e/%g to keep argument sync):
+// sign, integer part, '.', fractional digits (default precision 6).
+static void fmt_double_fixed(FmtOut* out, double v, int prec)
+{
+    if (prec < 0)
+        prec = 6;
+    int neg = v < 0;
+    double av = neg ? -v : v;
+    uint64_t ip = (uint64_t)av;
+    double fracScale = 1.0;
+    for (int i = 0; i < prec; i++)
+        fracScale *= 10.0;
+    uint64_t fp = (uint64_t)((av - (double)ip) * fracScale + 0.5);
+    if (fracScale > 1.0 && fp >= (uint64_t)fracScale)
+    {
+        ip++;
+        fp = 0;
+    }
+    if (neg)
+        fmt_putc(out, '-');
+    fmt_unsigned(out, ip, 10);
+    if (prec > 0)
+    {
+        fmt_putc(out, '.');
+        char tmp[32];
+        size_t len = fmt_u64_buf(tmp, sizeof(tmp), fp, 10);
+        for (size_t i = len; i < (size_t)prec; i++)
+            fmt_putc(out, '0');
+        for (size_t i = 0; i < len; i++)
+            fmt_putc(out, tmp[i]);
+    }
+}
+
 static int vformat_to(FmtOut* out, const char* fmt, va_list args)
 {
     while (*fmt)
@@ -165,28 +246,52 @@ static int vformat_to(FmtOut* out, const char* fmt, va_list args)
             if (*fmt == '+' || *fmt == ' ' || *fmt == '#') { fmt++; continue; }
             break;
         }
-        // width
-        while (*fmt >= '0' && *fmt <= '9')
+        // width ('*' consumes an int argument, negative = left-justify)
+        if (*fmt == '*')
         {
-            width = width * 10 + (*fmt - '0');
-            if (width > 4096) width = 4096;
             fmt++;
+            width = va_arg(args, int);
+            if (width < 0)
+            {
+                left = 1;
+                width = -width;
+            }
+            if (width > 4096) width = 4096;
         }
-        // precision (parsed, not fully applied; enough to keep arg sync)
+        else
+        {
+            while (*fmt >= '0' && *fmt <= '9')
+            {
+                width = width * 10 + (*fmt - '0');
+                if (width > 4096) width = 4096;
+                fmt++;
+            }
+        }
+        // precision ('.*' consumes an int; negative = unspecified)
         int hasPrec = 0;
         int prec = 0;
         if (*fmt == '.')
         {
             hasPrec = 1;
             fmt++;
-            while (*fmt >= '0' && *fmt <= '9')
+            if (*fmt == '*')
             {
-                prec = prec * 10 + (*fmt - '0');
-                if (prec > 4096) prec = 4096;
                 fmt++;
+                prec = va_arg(args, int);
+                if (prec < 0)
+                    hasPrec = 0;
+                if (prec > 4096) prec = 4096;
+            }
+            else
+            {
+                while (*fmt >= '0' && *fmt <= '9')
+                {
+                    prec = prec * 10 + (*fmt - '0');
+                    if (prec > 4096) prec = 4096;
+                    fmt++;
+                }
             }
         }
-        (void)hasPrec; (void)prec;
 
         int is_long = 0;
         if (*fmt == 'l')
@@ -194,6 +299,11 @@ static int vformat_to(FmtOut* out, const char* fmt, va_list args)
             is_long = 1;
             fmt++;
             if (*fmt == 'l') { is_long = 2; fmt++; }
+        }
+        else if (*fmt == 'h')
+        {
+            fmt++; // short/half args arrive promoted to int; consume as int
+            if (*fmt == 'h') fmt++;
         }
 
         char spec = *fmt++;
@@ -214,6 +324,8 @@ static int vformat_to(FmtOut* out, const char* fmt, va_list args)
                 if (!s) s = "(null)";
                 size_t len = 0;
                 while (s[len]) len++;
+                if (hasPrec && (size_t)prec < len)
+                    len = (size_t)prec;
                 fmt_emit_padded(out, s, len, width, left, ' ');
                 break;
             }
@@ -226,18 +338,30 @@ static int vformat_to(FmtOut* out, const char* fmt, va_list args)
                 else if (is_long) v = va_arg(args, long);
                 else v = va_arg(args, int);
                 size_t len = fmt_i64_buf(tmp, sizeof(tmp), v);
-                fmt_emit_padded(out, tmp, len, width, left, pad);
+                fmt_emit_number(out, tmp, len, v, 1, width, left, pad, prec, hasPrec);
                 break;
             }
             case 'u':
+            case 'o':
             {
                 char tmp[32];
                 uint64_t v;
                 if (is_long == 2) v = va_arg(args, unsigned long long);
                 else if (is_long) v = va_arg(args, unsigned long);
                 else v = va_arg(args, unsigned int);
-                size_t len = fmt_u64_buf(tmp, sizeof(tmp), v, 10);
-                fmt_emit_padded(out, tmp, len, width, left, pad);
+                size_t len = fmt_u64_buf(tmp, sizeof(tmp), v, spec == 'o' ? 8 : 10);
+                fmt_emit_number(out, tmp, len, (int64_t)v, 0, width, left, pad, prec, hasPrec);
+                break;
+            }
+            case 'f':
+            case 'e':
+            case 'g':
+            {
+                double dv = va_arg(args, double);
+                // Build into a temp via a count-only sub-format is complex;
+                // emit fixed notation directly (width/align applied loosely:
+                // enough to keep output sane and arguments in sync).
+                fmt_double_fixed(out, dv, hasPrec ? prec : 6);
                 break;
             }
             case 'x':
@@ -250,7 +374,7 @@ static int vformat_to(FmtOut* out, const char* fmt, va_list args)
                 else if (is_long) v = va_arg(args, unsigned long);
                 else v = va_arg(args, unsigned int);
                 size_t len = fmt_u64_buf(tmp, sizeof(tmp), v, 16);
-                fmt_emit_padded(out, tmp, len, width, left, pad);
+                fmt_emit_number(out, tmp, len, (int64_t)v, 0, width, left, pad, prec, hasPrec);
                 break;
             }
             case '\0':

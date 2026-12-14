@@ -12,6 +12,8 @@ static bool ata_wait_ready(void)
     for (int i = 0; i < 100000; i++)
     {
         uint8_t status = i686_inb(ATA_STATUS);
+        if (status & (ATA_SR_ERR | ATA_SR_DF))
+            return false;
         if ((status & ATA_SR_BSY) == 0 && (status & ATA_SR_DRDY) != 0)
             return true;
         i686_iowait();
@@ -25,6 +27,8 @@ static bool ata_wait_data(void)
     for (int i = 0; i < 100000; i++)
     {
         uint8_t status = i686_inb(ATA_STATUS);
+        if (status & (ATA_SR_ERR | ATA_SR_DF))
+            return false;
         if ((status & ATA_SR_BSY) == 0 && (status & ATA_SR_DRQ) != 0)
             return true;
         i686_iowait();
@@ -57,6 +61,15 @@ bool ata_initialize(uint8_t bootDrive)
     if (!ata_read_sectors_raw(0, 1, mbr))
     {
         log_warn(MODULE, "Failed to read MBR; treating disk as unpartitioned");
+        g_PartitionOffset = 0;
+        return true;
+    }
+
+    // Require the MBR signature before trusting the partition table;
+    // otherwise bytes in boot-code/BPB areas could be misread as entries.
+    if (mbr[510] != 0x55 || mbr[511] != 0xAA)
+    {
+        log_warn(MODULE, "No MBR signature; treating disk as unpartitioned");
         g_PartitionOffset = 0;
         return true;
     }
@@ -188,7 +201,13 @@ bool ata_write_sectors_raw(uint32_t lba, uint8_t sectorCount, const void* dataIn
     // Poll until not busy so callers can immediately read back.
     for (int i = 0; i < 100000; i++)
     {
-        if ((i686_inb(ATA_STATUS) & ATA_SR_BSY) == 0)
+        uint8_t status = i686_inb(ATA_STATUS);
+        if (status & (ATA_SR_ERR | ATA_SR_DF))
+        {
+            log_err(MODULE, "Write failed status=0x%x", status);
+            return false;
+        }
+        if ((status & ATA_SR_BSY) == 0)
             return true;
         i686_iowait();
     }
@@ -208,7 +227,10 @@ bool ata_flush(void)
     i686_outb(ATA_COMMAND, ATA_CMD_FLUSH_CACHE);
     for (int i = 0; i < 100000; i++)
     {
-        if ((i686_inb(ATA_STATUS) & ATA_SR_BSY) == 0)
+        uint8_t status = i686_inb(ATA_STATUS);
+        if (status & (ATA_SR_ERR | ATA_SR_DF))
+            return false;
+        if ((status & ATA_SR_BSY) == 0)
             return true;
         i686_iowait();
     }

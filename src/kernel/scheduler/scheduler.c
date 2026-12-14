@@ -20,7 +20,8 @@ typedef enum {
     TASK_STATE_RUNNING = 1,
     TASK_STATE_BLOCKED = 2,
     TASK_STATE_EXITED = 3,
-    TASK_STATE_ZOMBIE = 4
+    TASK_STATE_ZOMBIE = 4,
+    TASK_STATE_STOPPED = 5 // SIGSTOP/SIGTSTP: excluded from dispatch until SIGCONT
 } TaskState;
 
 // Saved ring-3 execution context of a task. It is captured from (and restored
@@ -623,7 +624,8 @@ void Scheduler_Dispatch()
         }
 
         if (previous >= 0 && (g_Tasks[previous].state == TASK_STATE_RUNNING ||
-                              g_Tasks[previous].state == TASK_STATE_BLOCKED))
+                              g_Tasks[previous].state == TASK_STATE_BLOCKED ||
+                              g_Tasks[previous].state == TASK_STATE_STOPPED))
         {
             // Interrupted a ring-3 task: remember where it was.
             Scheduler_SaveContext(&g_Tasks[previous], g_ISRRegs);
@@ -758,10 +760,14 @@ void Scheduler_Tick()
 {
     g_TickCount++;
 
-    // Wake sleeping tasks whose deadline has passed.
+    // Wake sleeping tasks whose deadline has passed. Signed-difference
+    // comparison is wraparound-safe; 0xFFFFFFFF is the waitpid sentinel
+    // and must never be treated as an elapsed deadline.
     for (int i = 0; i < MAX_TASKS; i++)
     {
-        if (g_Tasks[i].state == TASK_STATE_BLOCKED && g_Tasks[i].sleepUntil <= g_TickCount)
+        if (g_Tasks[i].state == TASK_STATE_BLOCKED &&
+            g_Tasks[i].sleepUntil != 0xFFFFFFFF &&
+            (int32_t)(g_TickCount - g_Tasks[i].sleepUntil) >= 0)
         {
             g_Tasks[i].state = TASK_STATE_READY;
             g_Tasks[i].sleepUntil = 0;
@@ -927,6 +933,27 @@ void Scheduler_SetTaskName(int taskId, const char* name)
     scheduler_set_task_name(&g_Tasks[taskId], name);
 }
 
+// Reap a zombie: release its stacks and return the slot to EXITED so
+// AddTask can reuse it. Single definition used by the waitpid fast path,
+// the exit wake path, and the kill wake path (previously the wake paths
+// returned the child pid without reaping, leaking the slot forever).
+static void scheduler_reap_zombie(Task* t)
+{
+    t->state = TASK_STATE_EXITED;
+    t->pid = 0;
+    t->parentPid = 0;
+    t->exitStatus = 0;
+    t->waitStatusPtr = 0;
+    t->waitPidTarget = 0;
+    if (t->kernelStackBase != 0) { kfree((void*)t->kernelStackBase); t->kernelStackBase = 0; }
+    scheduler_discard_user_stack(t);
+    t->stackTop = 0;
+    t->userStackTop = 0;
+    t->userEsp = 0;
+    t->userStackBase = 0;
+    t->name[0] = 0;
+}
+
 int Scheduler_Kill(int pid, int status)
 {
     if (pid <= 0) return -1;
@@ -966,19 +993,7 @@ int Scheduler_Kill(int pid, int status)
             if (c->parentPid != exitedPid) continue;
             if (c->state == TASK_STATE_ZOMBIE)
             {
-                c->state = TASK_STATE_EXITED;
-                c->pid = 0;
-                c->parentPid = 0;
-                c->exitStatus = 0;
-                c->waitStatusPtr = 0;
-                c->waitPidTarget = 0;
-                if (c->kernelStackBase != 0) { kfree((void*)c->kernelStackBase); c->kernelStackBase = 0; }
-                scheduler_discard_user_stack(c);
-                c->stackTop = 0;
-                c->userStackBase = 0;
-                c->userStackTop = 0;
-                c->userEsp = 0;
-                c->name[0] = 0;
+                scheduler_reap_zombie(c);
             }
             else if (c->state != TASK_STATE_EXITED)
             {
@@ -1019,6 +1034,7 @@ int Scheduler_Kill(int pid, int status)
             uint32_t callerDir = paging_get_kernel_directory();
             if (g_CurrentTaskIndex >= 0 && g_Tasks[g_CurrentTaskIndex].pageDirectoryPhys != 0)
                 callerDir = g_Tasks[g_CurrentTaskIndex].pageDirectoryPhys;
+            int wokeWaiter = 0;
             for (int j = 0; j < MAX_TASKS; j++)
             {
                 Task* w = &g_Tasks[j];
@@ -1040,8 +1056,13 @@ int Scheduler_Kill(int pid, int status)
                 w->ctx.eax = (uint32_t)exitedPid;
                 w->state = TASK_STATE_READY;
                 w->sleepUntil = 0;
+                wokeWaiter = 1;
                 break;
             }
+            // The waiter consumed the exit status: reap now instead of
+            // leaking the zombie slot until some unrelated cleanup.
+            if (wokeWaiter && t->state == TASK_STATE_ZOMBIE)
+                scheduler_reap_zombie(t);
         }
         return 0;
     }
@@ -1086,6 +1107,18 @@ int Scheduler_SendSignal(int pid, int sig)
     if (sig == SIGKILL)
         return Scheduler_Kill(pid, 128 + sig);
 
+    // SIGCONT resumes a stopped task (default action; also clears stop).
+    if (sig == SIGCONT)
+    {
+        t->sigPending &= ~(1u << sig);
+        if (t->state == TASK_STATE_STOPPED)
+        {
+            t->state = TASK_STATE_READY;
+            t->sleepUntil = 0;
+        }
+        return 0;
+    }
+
     uint32_t disp = t->sigHandlers[sig];
     if (disp == 1)
         return 0; // ignored
@@ -1093,13 +1126,31 @@ int Scheduler_SendSignal(int pid, int sig)
     {
         if (!scheduler_signal_is_default_fatal(sig))
             return 0; // default ignore
+        // Default STOP/TSTP: stop, do not kill.
+        if (sig == SIGSTOP || sig == SIGTSTP)
+        {
+            int self = (t == &g_Tasks[g_CurrentTaskIndex]);
+            t->state = TASK_STATE_STOPPED;
+            t->sleepUntil = 0;
+            if (self)
+                Scheduler_Yield(); // dispatch skips STOPPED; context saved there
+            return 0;
+        }
         return Scheduler_Kill(pid, 128 + sig);
     }
 
-    // Caught: make pending. Wake sleepers so they can take delivery soon.
+    // Caught: make pending. Wake blocked tasks only when the signal is
+    // actually deliverable (not masked); sleepers return early, waitpid
+    // waiters wake with EINTR (-4) instead of hanging until a child exits.
     t->sigPending |= (1u << sig);
-    if (t->state == TASK_STATE_BLOCKED && t->sleepUntil != 0xFFFFFFFF && t->sleepUntil != 0)
+    if ((t->sigPending & ~t->sigBlocked) != 0 && t->state == TASK_STATE_BLOCKED)
     {
+        if (t->sleepUntil == 0xFFFFFFFF)
+        {
+            t->waitStatusPtr = 0;
+            t->waitPidTarget = 0;
+            t->ctx.eax = (uint32_t)-4; // -EINTR for the interrupted waitpid
+        }
         t->state = TASK_STATE_READY;
         t->sleepUntil = 0;
     }
@@ -1439,22 +1490,9 @@ int Scheduler_WaitPid(int pid, int* statusOut, int options)
                     if (copy_to_user(statusOut, &st, sizeof(st)) != 0)
                         return -1;
                 }
-                // Reap
-                t->state = TASK_STATE_EXITED;
-                t->pid = 0;
-                t->parentPid = 0;
-                t->exitStatus = 0;
-                t->waitStatusPtr = 0;
-                t->waitPidTarget = 0;
-                // Free stacks now (zombie is not running).
-                if (t->kernelStackBase != 0) { kfree((void*)t->kernelStackBase); t->kernelStackBase = 0; }
-                // User stack frames were already freed with the address space on exit.
-                scheduler_discard_user_stack(t);
-                t->stackTop = 0;
-                t->userStackTop = 0;
-                t->userEsp = 0;
-                t->userStackBase = 0;
-                t->name[0] = 0;
+                // Reap (user stack frames were already freed with the
+                // address space on exit; discard is idempotent).
+                scheduler_reap_zombie(t);
                 return childPid;
             }
         }
@@ -1489,6 +1527,10 @@ void Scheduler_SleepTicks(uint32_t ticks)
     Task* t = &g_Tasks[g_CurrentTaskIndex];
     if (t->state != TASK_STATE_RUNNING)
         return;
+    // Clamp to signed-positive range so the deadline cannot wrap into
+    // the past (or onto the 0xFFFFFFFF waitpid sentinel).
+    if (ticks > 0x7FFFFFFFu)
+        ticks = 0x7FFFFFFFu;
     t->sleepUntil = g_TickCount + ticks;
     t->state = TASK_STATE_BLOCKED;
     t->quantumLeft = 0;
@@ -1551,19 +1593,7 @@ void Scheduler_ExitWithStatus(int status)
         if (c->state == TASK_STATE_ZOMBIE)
         {
             // Parent is exiting without waiting: reap the zombie now.
-            c->state = TASK_STATE_EXITED;
-            c->pid = 0;
-            c->parentPid = 0;
-            c->exitStatus = 0;
-            c->waitStatusPtr = 0;
-            c->waitPidTarget = 0;
-            if (c->kernelStackBase != 0) { kfree((void*)c->kernelStackBase); c->kernelStackBase = 0; }
-            scheduler_discard_user_stack(c);
-            c->stackTop = 0;
-            c->userStackBase = 0;
-            c->userStackTop = 0;
-            c->userEsp = 0;
-            c->name[0] = 0;
+            scheduler_reap_zombie(c);
         }
         else if (c->state != TASK_STATE_EXITED)
         {
@@ -1608,6 +1638,7 @@ void Scheduler_ExitWithStatus(int status)
     // Wake only the parent if it is blocked in waitpid for this child (or any).
     if (hasParent)
     {
+        int wokeWaiter = 0;
         for (int i = 0; i < MAX_TASKS; i++)
         {
             Task* w = &g_Tasks[i];
@@ -1629,8 +1660,11 @@ void Scheduler_ExitWithStatus(int status)
             w->ctx.eax = (uint32_t)exitedPid;
             w->state = TASK_STATE_READY;
             w->sleepUntil = 0;
+            wokeWaiter = 1;
             break; // one waiter consumes this zombie
         }
+        if (wokeWaiter && t->state == TASK_STATE_ZOMBIE)
+            scheduler_reap_zombie(t);
     }
 
     Scheduler_Dispatch();

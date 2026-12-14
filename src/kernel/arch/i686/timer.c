@@ -14,10 +14,18 @@
 
 void i686_Timer_Initialize(uint32_t frequencyHz)
 {
-    uint32_t reload = PIT_CLOCK_HZ / frequencyHz;
+    // Validate/clamp: 0 would divide by zero; reload must fit in 16 bits
+    // (65536 is encodable as 0, but keep the divisor range explicit).
+    if (frequencyHz == 0)
+        frequencyHz = 100;
+    if (frequencyHz > PIT_CLOCK_HZ)
+        frequencyHz = PIT_CLOCK_HZ;
+    uint32_t reload = (PIT_CLOCK_HZ + frequencyHz / 2) / frequencyHz;
 
     if (reload == 0)
         reload = 1;
+    if (reload > 65536)
+        reload = 65536;
 
     // Program channel 0 as mode 3 (square wave) with lobyte/hibyte access.
     // Send the control word first: data-port writes are only latched as a

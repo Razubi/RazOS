@@ -25,9 +25,19 @@ static size_t   g_Tail = 0;
 static size_t   g_Count = 0;
 static int      g_Initialized = 0;
 static int      g_Escape = 0;   // pending E0 prefix (extended scancodes)
+static int      g_PauseBytes = 0; // remaining Pause-sequence bytes to swallow
+static int      g_PendingSigint = 0; // Ctrl+C seen in IRQ1, delivered in keyboard_read
+static uint8_t  g_EchoBuf[128];
+static size_t   g_EchoHead = 0;
+static size_t   g_EchoTail = 0;
 static int      g_LShift = 0;
 static int      g_RShift = 0;
 static int      g_Ctrl = 0;
+static int      g_Alt = 0;
+
+// Extended sentinels for GUI-level shortcuts (see keyboard.h).
+#define KEYCODE_ALT_TAB   0x90 // Alt+Tab: next app
+#define KEYCODE_ALT_STAB  0x91 // Alt+Shift+Tab: previous app
 
 // Console termios state (defaults: raw byte delivery, no echo, no ISIG).
 #define KB_ICANON 0x01
@@ -97,13 +107,49 @@ static const uint8_t g_ScanToAscii[128] = {
 
 static void keyboard_enqueue(uint8_t byte)
 {
+    // Producers run in IRQ1/IRQ11/syscall contexts; the consumer updates
+    // the same counters in process context. Serialize count/tail updates.
+    i686_DisableInterrupts();
     if (g_Count >= KEYBOARD_BUFFER_SIZE)
+    {
+        i686_EnableInterrupts();
         return;   // full: drop the newest byte
+    }
 
     g_Buffer[g_Tail] = byte;
     g_Tail = (g_Tail + 1) % KEYBOARD_BUFFER_SIZE;
     g_Count++;
+    i686_EnableInterrupts();
     input_enqueue_key(byte);
+}
+
+// Canonical echo is queued here in IRQ1 and flushed by keyboard_read() in
+// process context: VGA_putc from IRQ can interleave with an interrupted
+// task's own VGA output and corrupt both streams.
+static void keyboard_echo_push(uint8_t c)
+{
+    size_t nx = (g_EchoTail + 1) % sizeof(g_EchoBuf);
+    if (nx == g_EchoHead)
+        return; // full: drop echo (best-effort display only)
+    g_EchoBuf[g_EchoTail] = c;
+    g_EchoTail = nx;
+}
+
+static void keyboard_echo_drain(void)
+{
+    for (;;)
+    {
+        i686_DisableInterrupts();
+        if (g_EchoHead == g_EchoTail)
+        {
+            i686_EnableInterrupts();
+            return;
+        }
+        uint8_t c = g_EchoBuf[g_EchoHead];
+        g_EchoHead = (g_EchoHead + 1) % sizeof(g_EchoBuf);
+        i686_EnableInterrupts();
+        VGA_putc((char)c);
+    }
 }
 
 static void keyboard_handle_extended(uint8_t code)
@@ -141,6 +187,15 @@ void keyboard_irq_handler(Registers* regs)
             break;
         uint8_t scancode = i686_inb(PS2_DATA_PORT);
 
+        if (g_PauseBytes > 0)
+        {
+            // Swallow the rest of a Pause sequence (E1 1D 45 ...): the
+            // bytes may not have arrived yet, so consume them across IRQ
+            // invocations instead of reading the port blindly (which ate
+            // unrelated traffic and left 0x1D to latch Ctrl).
+            g_PauseBytes--;
+            continue;
+        }
         if (scancode == 0xE0)
         {
             g_Escape = 1;
@@ -148,9 +203,7 @@ void keyboard_irq_handler(Registers* regs)
         }
         if (scancode == 0xE1)
         {
-            // Pause/BREAK sends E1 1D 45; consume the whole sequence.
-            i686_inb(PS2_DATA_PORT);
-            i686_inb(PS2_DATA_PORT);
+            g_PauseBytes = 2;
             g_Escape = 0;
             continue;
         }
@@ -173,6 +226,17 @@ void keyboard_irq_handler(Registers* regs)
         if (scancode == 0x1D) { g_Ctrl = 1; continue; }
         if (scancode == 0x9D) { g_Ctrl = 0; continue; }
 
+        // Track Alt (make 0x38, break 0xB8).
+        if (scancode == 0x38) { g_Alt = 1; continue; }
+        if (scancode == 0xB8) { g_Alt = 0; continue; }
+
+        // Alt+Tab / Alt+Shift+Tab: deliver a GUI app-switch sentinel.
+        if (g_Alt && scancode == 0x0F)
+        {
+            keyboard_enqueue((g_LShift || g_RShift) ? KEYCODE_ALT_STAB : KEYCODE_ALT_TAB);
+            continue;
+        }
+
         // Escape key (make 0x01).
         if (scancode == 0x01) { keyboard_enqueue(0x1B); continue; }
 
@@ -185,7 +249,9 @@ void keyboard_irq_handler(Registers* regs)
         {
             if (ascii == 'c' && (g_TermiosFlags & KB_ISIG))
             {
-                Scheduler_SignalCurrent(2); // SIGINT
+                // Defer: fatal signal teardown must not run in IRQ1.
+                // keyboard_read() delivers it in process context.
+                g_PendingSigint = 1;
             }
             else
             {
@@ -208,7 +274,7 @@ void keyboard_irq_handler(Registers* regs)
                 keyboard_enqueue('\n');
                 g_LineLen = 0;
                 if (g_TermiosFlags & KB_ECHO)
-                    VGA_putc('\n');
+                    keyboard_echo_push('\n');
             }
             else if (ascii == '\b' || ascii == 0x7F)
             {
@@ -217,9 +283,9 @@ void keyboard_irq_handler(Registers* regs)
                     g_LineLen--;
                     if (g_TermiosFlags & KB_ECHO)
                     {
-                        VGA_putc('\b');
-                        VGA_putc(' ');
-                        VGA_putc('\b');
+                        keyboard_echo_push('\b');
+                        keyboard_echo_push(' ');
+                        keyboard_echo_push('\b');
                     }
                 }
             }
@@ -229,7 +295,7 @@ void keyboard_irq_handler(Registers* regs)
                 {
                     g_LineBuf[g_LineLen++] = (char)ascii;
                     if (g_TermiosFlags & KB_ECHO)
-                        VGA_putc((char)ascii);
+                        keyboard_echo_push((uint8_t)ascii);
                 }
             }
             continue;
@@ -246,28 +312,49 @@ void keyboard_enqueue_byte(uint8_t byte)
 
 size_t keyboard_read(uint8_t* data, size_t size)
 {
+    // Deliver a Ctrl+C deferred from IRQ1 (process context is safe for
+    // fatal-signal teardown; may not return if it kills this task).
+    if (g_PendingSigint && (g_TermiosFlags & KB_ISIG))
+    {
+        g_PendingSigint = 0;
+        keyboard_echo_drain();
+        Scheduler_SignalCurrent(2); // SIGINT
+    }
+    keyboard_echo_drain();
+
     size_t read = 0;
+    i686_DisableInterrupts();
     while (read < size && g_Count > 0)
     {
         data[read++] = g_Buffer[g_Head];
         g_Head = (g_Head + 1) % KEYBOARD_BUFFER_SIZE;
         g_Count--;
     }
+    i686_EnableInterrupts();
     return read;
 }
 
 size_t keyboard_available(void)
 {
-    return g_Count;
+    i686_DisableInterrupts();
+    size_t n = g_Count;
+    i686_EnableInterrupts();
+    return n;
 }
 
 void keyboard_flush(void)
 {
+    i686_DisableInterrupts();
     g_Head = 0;
     g_Tail = 0;
     g_Count = 0;
     g_Escape = 0;
+    g_PauseBytes = 0;
+    g_PendingSigint = 0;
+    g_EchoHead = 0;
+    g_EchoTail = 0;
     g_LineLen = 0;
+    i686_EnableInterrupts();
 }
 
 void keyboard_initialize(void)

@@ -210,6 +210,8 @@ def test(name, fn):
 
 # --- Boot / banner ---
 def t_boot():
+    # The desktop boots with the Terminal window open and focused.
+    wait_for(lambda l: any('Manta' in line for line in l), boot_timeout, 'desktop')
     lines = wait_for(lambda l: any('$' in line for line in l), boot_timeout, 'shell prompt')
     txt = screen_text(lines)
     # The kernel prints 'RazOS v0.1' before the GUI runs; the GUI then clears
