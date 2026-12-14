@@ -1,4 +1,5 @@
 #include "keyboard.h"
+#include <drivers/input.h>
 #include <arch/i686/io.h>
 #include <arch/i686/irq.h>
 #include <arch/i686/i8259.h>
@@ -79,6 +80,9 @@ static uint8_t keyboard_shifted(uint8_t ascii)
 }
 
 // Set 1 scancode -> ASCII for unshifted keys. 0 means no printable mapping.
+// (keyboard_enqueue below is the single funnel for IRQ1 make-key delivery,
+// canonical-line flush and keyboard_enqueue_byte/wheel sentinels; it also
+// mirrors every delivered byte into the unified input queue.)
 // Index is the raw scancode (0..0x7F).
 static const uint8_t g_ScanToAscii[128] = {
     /* 0x00 */ 0,   0,   '1', '2', '3', '4', '5', '6', '7', '8', '9', '0', '-', '=', '\b', '\t',
@@ -99,6 +103,7 @@ static void keyboard_enqueue(uint8_t byte)
     g_Buffer[g_Tail] = byte;
     g_Tail = (g_Tail + 1) % KEYBOARD_BUFFER_SIZE;
     g_Count++;
+    input_enqueue_key(byte);
 }
 
 static void keyboard_handle_extended(uint8_t code)

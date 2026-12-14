@@ -142,6 +142,20 @@ int fb_blit(const SyscallFbBlit* blit)
     return syscall1(SYS_FB_BLIT, (int)(uintptr_t)blit);
 }
 
+int fb_text(const SyscallFbText* text)
+{
+    if (!text)
+        return -1;
+    return syscall1(SYS_FB_TEXT, (int)(uintptr_t)text);
+}
+
+int input_next(InputEvent* out)
+{
+    if (!out)
+        return -1;
+    return syscall1(SYS_INPUT_NEXT, (int)(uintptr_t)out);
+}
+
 void yield(void)
 {
     (void)syscall1(SYS_YIELD, 0);

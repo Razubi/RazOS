@@ -4,6 +4,8 @@
 
 // Minimal POSIX-like syscall wrappers backed by int 0x80.
 
+typedef int ssize_t;
+
 // Environment pointer: set by crt0 from the initial stack's envp.
 // Entries are "name=value" strings.
 extern char** environ;
@@ -57,6 +59,10 @@ int exec(const char* path);
 // NULL-terminated; if NULL, it defaults to {path, NULL}. `envp` may be NULL.
 // Does not return on success; returns -1 on failure.
 int execve(const char* path, char* const argv[], char* const envp[]);
+
+// execvp(file, argv): like execve, but searches $PATH when `file` has no '/'.
+// Does not return on success; returns -1 on failure.
+int execvp(const char* file, char* const argv[]);
 
 // spawn(path, argv, envp): load `path` as a new child process without replacing
 // the caller. `argv` may be NULL (defaults to {path, NULL}); `envp` may be
@@ -137,10 +143,17 @@ int terminal_session(int master_write_fd, int master_read_fd, unsigned short col
 
 // Framebuffer (SYS_FB_INFO/ENABLE/BLIT; structs in syscall.h). fb_info fills
 // mode/geometry (fb_active=0 until enabled), fb_enable(mode) sets the video
-// mode (0 = default), fb_blit copies a w*h block of 0x00RRGGBB pixels.
+// mode (FB_MODE_* in syscall.h, FB_MODE_OFF restores text), fb_blit copies a
+// w*h block of 0x00RRGGBB pixels, fb_text renders VGA text cells with the
+// kernel font at a pixel scale.
 int fb_info(SyscallFbInfo* out);
 int fb_enable(int mode);
 int fb_blit(const SyscallFbBlit* blit);
+int fb_text(const SyscallFbText* text);
+
+// Unified input event queue (SYS_INPUT_NEXT; InputEvent in syscall.h).
+// Returns 1 and fills *out, 0 if no event pending, -1 on error.
+int input_next(InputEvent* out);
 
 // Minimal ioctl (TCGETS/TCSETS on fd 0; see termios.h).
 int ioctl(int fd, unsigned long request, void* arg);

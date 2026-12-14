@@ -38,7 +38,17 @@ typedef struct
     uint32_t session_id;
     uint16_t cols;
     uint16_t rows;
-    uint32_t termios_flags; // stored only; path is always raw (no canon/echo)
+    uint32_t termios_flags; // ICANON|TECHO|TISIG, applied on master writes
+    // PTY line discipline state; only meaningful on the session input pipe
+    // (term_input: master -> slave stdin). linebuf accumulates canonical
+    // input until delivery; session_pid is the slave task recorded on its
+    // first slave-side read/write (for TISIG SIGINT delivery).
+    int term_input;          // 1 = input pipe (parent->child), 0 = output
+    int session_pid;         // slave pid, 0 = unknown
+    uint8_t linebuf[256];
+    int linelen;
+    int eof_pending;         // Ctrl+D on empty line: next slave read = 0
+    int line_overflow_logged;
 } VFS_PipeObj;
 
 typedef struct
@@ -321,6 +331,154 @@ static int vfs_pipe_write(VFS_PipeObj* p, const uint8_t* data, size_t size)
     return (int)n;
 }
 
+// --- PTY line discipline (terminal-session master writes only) ---
+//
+// Applied in VFS_Write when the fd is the master write end of a session's
+// input pipe (term_input) and any of ICANON/TECHO/TISIG is set in the
+// session termios_flags. Ordinary pipes and the default flags==0 raw path
+// are untouched. Delivered bytes land in the same ring the slave reads;
+// echo goes to the peer (output) pipe so the master (GUI) displays it.
+
+static VFS_PipeObj* vfs_terminal_peer(VFS_PipeObj* p)
+{
+    if (p == 0 || !p->is_terminal || p->session_id == 0)
+        return 0;
+    for (int i = 0; i < VFS_MAX_PIPES; i++)
+    {
+        VFS_PipeObj* q = &g_Pipes[i];
+        if (q != p && q->in_use && q->is_terminal && q->session_id == p->session_id)
+            return q;
+    }
+    return 0;
+}
+
+// Best-effort bounded push into a pipe ring: stops on would-block/error.
+static void vfs_pipe_push_best_effort(VFS_PipeObj* p, const uint8_t* data, size_t size)
+{
+    size_t off = 0;
+    while (off < size)
+    {
+        int r = vfs_pipe_write(p, data + off, size - off);
+        if (r <= 0)
+            break;
+        off += (size_t)r;
+    }
+}
+
+static void vfs_terminal_echo(VFS_PipeObj* inPipe, const uint8_t* data, size_t size)
+{
+    VFS_PipeObj* peer = vfs_terminal_peer(inPipe);
+    if (peer != 0)
+        vfs_pipe_push_best_effort(peer, data, size);
+}
+
+// Record the slave task's pid on both session pipes (first slave-side
+// read/write). Slave side is structural: read end of the input pipe or
+// write end of the output pipe. Used for TISIG SIGINT delivery.
+static void vfs_terminal_record_slave_pid(VFS_PipeObj* p, int pipe_write_end)
+{
+    int is_slave_side = p->term_input ? !pipe_write_end : pipe_write_end;
+    if (!is_slave_side || p->session_pid != 0)
+        return;
+    int pid = Scheduler_GetPid();
+    if (pid <= 0)
+        return;
+    p->session_pid = pid;
+    VFS_PipeObj* peer = vfs_terminal_peer(p);
+    if (peer != 0)
+        peer->session_pid = pid;
+}
+
+// Run one master-written byte through the discipline. Returns nothing:
+// bytes are echoed, buffered, delivered, or consumed by signal handling.
+// Consumed-for-write accounting is the caller's (master write always
+// reports the full input size).
+static void vfs_terminal_discipline_byte(VFS_PipeObj* inPipe, uint8_t b)
+{
+    uint32_t flags = inPipe->termios_flags;
+    int canon = (flags & ICANON) != 0;
+    int echo = (flags & TECHO) != 0;
+
+    // Ctrl+C with TISIG: discard the line, echo ^C, signal the slave.
+    // Never delivered as a byte.
+    if (b == 0x03 && (flags & TISIG))
+    {
+        inPipe->linelen = 0;
+        inPipe->line_overflow_logged = 0;
+        if (echo)
+            vfs_terminal_echo(inPipe, (const uint8_t*)"^C\n", 3);
+        if (inPipe->session_pid > 0)
+        {
+            if (Scheduler_SendSignal(inPipe->session_pid, SIGINT) != 0)
+                log_warn(MODULE, "PTY Ctrl+C: SIGINT to pid %d failed", inPipe->session_pid);
+        }
+        else
+        {
+            log_warn(MODULE, "PTY Ctrl+C dropped: slave pid unknown");
+        }
+        return;
+    }
+
+    if (!canon)
+    {
+        // Raw delivery (current behavior) plus optional echo.
+        vfs_pipe_push_best_effort(inPipe, &b, 1);
+        if (echo)
+            vfs_terminal_echo(inPipe, &b, 1);
+        return;
+    }
+
+    // Canonical mode: gate delivery until end-of-line.
+    if (b == '\n')
+    {
+        if (echo)
+            vfs_terminal_echo(inPipe, &b, 1);
+        vfs_pipe_push_best_effort(inPipe, inPipe->linebuf, (size_t)inPipe->linelen);
+        vfs_pipe_push_best_effort(inPipe, &b, 1);
+        inPipe->eof_pending = 0;
+        inPipe->linelen = 0;
+        inPipe->line_overflow_logged = 0;
+    }
+    else if (b == 0x08 || b == 0x7F)
+    {
+        if (inPipe->linelen > 0)
+        {
+            inPipe->linelen--;
+            if (echo)
+                vfs_terminal_echo(inPipe, (const uint8_t*)"\b \b", 3);
+        }
+    }
+    else if (b == 0x04) // Ctrl+D: deliver buffered line, or EOF if empty
+    {
+        if (inPipe->linelen > 0)
+        {
+            vfs_pipe_push_best_effort(inPipe, inPipe->linebuf, (size_t)inPipe->linelen);
+            inPipe->eof_pending = 0;
+            inPipe->linelen = 0;
+            inPipe->line_overflow_logged = 0;
+        }
+        else
+        {
+            inPipe->eof_pending = 1;
+        }
+    }
+    else
+    {
+        if (inPipe->linelen < (int)sizeof(inPipe->linebuf))
+        {
+            inPipe->linebuf[inPipe->linelen++] = b;
+        }
+        else if (!inPipe->line_overflow_logged)
+        {
+            inPipe->line_overflow_logged = 1; // drop extra bytes, still echo
+            log_warn(MODULE, "PTY line buffer full (session %u): dropping input",
+                     inPipe->session_id);
+        }
+        if (echo)
+            vfs_terminal_echo(inPipe, &b, 1);
+    }
+}
+
 // --- read/write dispatch ---
 
 int VFS_Write(fd_t file, uint8_t* data, size_t size)
@@ -356,9 +514,19 @@ int VFS_Write(fd_t file, uint8_t* data, size_t size)
     {
         if (!e->pipe_write_end)
             return -1;
-        // Terminal-session pipes take the same path: a raw byte stream with
-        // no canonical processing/echo (the child does its own line editing).
-        return vfs_pipe_write(&g_Pipes[e->pipe_index], data, size);
+        VFS_PipeObj* p = &g_Pipes[e->pipe_index];
+        if (p->in_use && p->is_terminal)
+            vfs_terminal_record_slave_pid(p, e->pipe_write_end);
+        // PTY line discipline: master writes on the session input pipe only,
+        // and only when the session opted in via termios flags (default 0 =
+        // raw passthrough, unchanged behavior).
+        if (p->in_use && p->is_terminal && p->term_input && p->termios_flags != 0)
+        {
+            for (size_t i = 0; i < size; i++)
+                vfs_terminal_discipline_byte(p, data[i]);
+            return (int)size;
+        }
+        return vfs_pipe_write(p, data, size);
     }
 
     // FAT
@@ -403,8 +571,21 @@ int VFS_Read(fd_t file, uint8_t* data, size_t size)
     {
         if (e->pipe_write_end)
             return -1;
-        // See VFS_Write: terminal or not, reads are raw and unprocessed.
-        return vfs_pipe_read(&g_Pipes[e->pipe_index], data, size);
+        VFS_PipeObj* p = &g_Pipes[e->pipe_index];
+        if (p->in_use && p->is_terminal)
+        {
+            vfs_terminal_record_slave_pid(p, e->pipe_write_end);
+            // Ctrl+D on an empty canonical line reads as EOF (one 0), then
+            // normal would-block/EOF ring semantics resume.
+            if (p->term_input && p->eof_pending && p->count == 0)
+            {
+                p->eof_pending = 0;
+                return 0;
+            }
+        }
+        // Reads are otherwise raw: canonical gating already happened on the
+        // master write path, so only completed lines are in the ring.
+        return vfs_pipe_read(p, data, size);
     }
 
     // FAT
@@ -609,7 +790,13 @@ int VFS_MarkTerminalSession(fd_t master_write_fd, fd_t master_read_fd,
         both[i]->cols = cols;
         both[i]->rows = rows;
         both[i]->termios_flags = 0; // raw: ICANON/TECHO/TISIG clear
+        both[i]->session_pid = 0;
+        both[i]->linelen = 0;
+        both[i]->eof_pending = 0;
+        both[i]->line_overflow_logged = 0;
     }
+    inPipe->term_input = 1;  // master -> slave stdin (discipline applies here)
+    outPipe->term_input = 0; // slave stdout -> master (echo lands here)
 
     mw->terminal_side = VFS_TERM_SIDE_MASTER;
     mr->terminal_side = VFS_TERM_SIDE_MASTER;
@@ -702,9 +889,19 @@ int VFS_Ioctl(fd_t fd, unsigned long request, void* arg)
     }
     if (request == TCSETS)
     {
-        // Keep both pipes of the session in agreement; kernel path stays
-        // raw regardless of the stored bits (see vfs.h).
+        // Keep both pipes of the session in agreement. The stored bits now
+        // drive the PTY line discipline on master writes (see vfs.h).
         uint32_t flags = *(uint32_t*)arg & (ICANON | TECHO | TISIG);
+        if ((p->termios_flags & ICANON) && !(flags & ICANON))
+        {
+            // Leaving canonical mode: discard any partial line (matches the
+            // console keyboard driver's TCSETS behavior).
+            VFS_PipeObj* peer = vfs_terminal_peer(p);
+            if (p->term_input)
+                p->linelen = 0;
+            if (peer != 0 && peer->term_input)
+                peer->linelen = 0;
+        }
         for (int i = 0; i < VFS_MAX_PIPES; i++)
         {
             if (g_Pipes[i].in_use && g_Pipes[i].is_terminal &&

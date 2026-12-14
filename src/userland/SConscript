@@ -37,7 +37,7 @@ crt0 = env.Object(os.path.relpath(env.File('libuser/crt0.c').srcnode().path,
 # it spawns the shell (/bin/shell.elf) inside its terminal window.
 program_names = ['gui', 'shell', 'hello', 'mico', 'ls', 'cat', 'echo',
                  'cp', 'head', 'tail', 'grep', 'hexdump', 'date', 'sleep',
-                 'fbtest']
+                 'fbtest', 'ptytest']
 program_nodes = []
 
 flat_binaries = []
@@ -56,6 +56,86 @@ for name in program_names:
                             '$OBJCOPY -O binary $SOURCE $TARGET')[0]
     prog_env.Default(flat)
     flat_binaries.append(flat)
+
+# --- tcc: C compiler for RazOS -------------------------------------------------
+# Upstream TinyCC sources live under tcc/src (unmodified except for a few
+# documented open() call sites); RazOS-specific configuration and libc shims
+# live under tcc/razos. TCC is built ONE_SOURCE, so tcc.c pulls in the whole
+# compiler. libgcc provides the 64-bit helpers the compiler needs.
+tcc_env = env.Clone()
+tcc_env.Append(
+    CPPPATH = ['tcc/src', 'tcc/razos'],
+    CPPDEFINES = ['TCC_TARGET_I386'],
+    LINKFLAGS = ['-lgcc'],
+)
+tcc_objects = [
+    tcc_env.Object('tcc/src/tcc.c'),
+    tcc_env.Object('tcc/razos/compat.c'),
+]
+tcc_elf = tcc_env.Program('tcc.elf', [crt0] + tcc_objects + [libuser])[0]
+tcc_env.Default(tcc_elf)
+program_nodes.append(tcc_elf)
+tcc_flat = tcc_env.Command('tcc.bin', tcc_elf, '$OBJCOPY -O binary $SOURCE $TARGET')[0]
+tcc_env.Default(tcc_flat)
+flat_binaries.append(tcc_flat)
+
+# --- tcc runtime for on-OS C development ---------------------------------------
+# Everything a program compiled *inside* RazOS needs:
+#   /usr/include            RazOS libc headers (this tree's include/)
+#   /usr/lib/tcc/include    TCC's own headers (stdarg.h, stddef.h, ...)
+#   /usr/lib/tcc/lib        crt1/crti/crtn, libtcc1.a, libc.a
+# The runtime lives in the image so tcc can find it via -B /usr/lib/tcc.
+tcc_rt_env = env.Clone()
+tcc_rt_env.Append(CPPPATH = ['tcc/src/include'])
+
+# TCC's target runtime: arithmetic helpers, alloca, varargs support.
+# alloca86.S is GNU-as syntax, so compile it with gcc directly (the project's
+# $ASFLAGS are nasm-style).
+alloca86 = tcc_rt_env.Command('runtime/alloca86.o', 'tcc/src/lib/alloca86.S',
+                              '$CC -m32 -c -o $TARGET $SOURCE')
+libtcc1 = tcc_rt_env.StaticLibrary('runtime/libtcc1', [
+    tcc_rt_env.Object('tcc/src/lib/libtcc1.c'),
+    alloca86,
+    tcc_rt_env.Object('tcc/src/lib/va_list.c'),
+])
+tcc_rt_env.Default(libtcc1)
+
+# libc for compiled programs: libuser plus the compat shims.
+libc = tcc_rt_env.StaticLibrary('runtime/libc',
+                                libuser_objects + [tcc_env.Object('tcc/razos/compat.c')])
+tcc_rt_env.Default(libc)
+
+# Startup objects: crt1 is the program entry, crti/crtn are the init stubs
+# TCC links around user code.
+crt1 = tcc_rt_env.InstallAs('runtime/crt1.o', crt0)[0]
+crti = tcc_rt_env.Command('runtime/crti.o', 'tcc/razos/crti.S',
+                          '$CC -m32 -c -o $TARGET $SOURCE')
+crtn = tcc_rt_env.Command('runtime/crtn.o', 'tcc/razos/crtn.S',
+                          '$CC -m32 -c -o $TARGET $SOURCE')
+tcc_rt_env.Default([crt1, crti, crtn])
+
+# Map files into the image as "<image path>=<host path>" pairs.
+def runtime_install():
+    def as_node(n):
+        # Some builders (StaticLibrary, InstallAs, Glob) return a NodeList.
+        while not hasattr(n, 'abspath'):
+            n = n[0]
+        return n
+    pairs = []
+    for h in env.Glob('include/*.h'):
+        pairs.append(('usr/include/' + h.name, h.srcnode()))
+    for h in env.Glob('include/*/*.h'):
+        pairs.append(('usr/include/' + h.get_path().split('include/', 1)[1], h.srcnode()))
+    for h in env.Glob('tcc/src/include/*.h'):
+        pairs.append(('usr/lib/tcc/include/' + h.name, h.srcnode()))
+    for name, node in [('crt1.o', crt1), ('crti.o', crti), ('crtn.o', crtn),
+                       ('libc.a', libc)]:
+        pairs.append(('usr/lib/tcc/lib/' + name, as_node(node)))
+    # tcc_add_support() looks for libtcc1.a in the TCC dir itself.
+    pairs.append(('usr/lib/tcc/libtcc1.a', as_node(libtcc1)))
+    return ' '.join(f'{img}={node.abspath}' for img, node in pairs)
+
+TARGET_ENVIRONMENT['EXTRA_IMAGE_FILES'] = runtime_install()
 
 # Publish the program paths to the image and kernel SConscripts via the shared
 # target environment (a space-separated string survives SCons variable handling).

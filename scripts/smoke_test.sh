@@ -49,6 +49,10 @@ port = int(sys.argv[2])
 vga_path = sys.argv[3]
 boot_timeout = float(sys.argv[4])
 cmd_timeout = float(sys.argv[5])
+# Optional: hex address of kernel g_ShadowCells (text frame mirror). In
+# framebuffer graphics mode the 0xb8000 aperture reads back 0xFF garbage,
+# so fall back to the shadow, whose byte layout matches the text buffer.
+shadow_addr = sys.argv[6] if len(sys.argv) > 6 and sys.argv[6] != "0" else None
 
 def connect():
     deadline = time.time() + 10
@@ -84,14 +88,22 @@ def send_cmd(c, wait=0.25):
             break
     return data
 
-def dump_vga():
-    # Read enough bytes for 80x25 text cells (2 bytes each) = 4000 bytes.
-    raw = send_cmd('xp /4000bx 0xb8000', wait=0.35)
+def _dump_bytes(addr):
+    raw = send_cmd('xp /4000bx %s' % addr, wait=0.35)
     b = raw.decode('latin1', errors='ignore')
-    bytes_list = []
+    out = []
     for m in re.finditer(r'[0-9a-fA-F]+:\s*((?:0x[0-9a-fA-F]+\s*)+)', b):
         for hx in re.finditer(r'0x([0-9a-fA-F]+)', m.group(1)):
-            bytes_list.append(int(hx.group(1), 16))
+            out.append(int(hx.group(1), 16))
+    return out
+
+def dump_vga():
+    # Read enough bytes for 80x25 text cells (2 bytes each) = 4000 bytes.
+    bytes_list = _dump_bytes('0xb8000')
+    if shadow_addr and bytes_list.count(0xFF) > 3000:
+        # Graphics mode: text aperture reads back 0xFF; use the kernel
+        # shadow frame instead (same char/attr byte layout).
+        bytes_list = _dump_bytes(shadow_addr)
     # Each VGA cell is [char, attr]
     chars = []
     for i in range(0, min(len(bytes_list), 4000), 2):
@@ -202,8 +214,8 @@ def t_boot():
     txt = screen_text(lines)
     # The kernel prints 'RazOS v0.1' before the GUI runs; the GUI then clears
     # the screen, so check the GUI + shell content rather than the banner.
-    if 'RazOS GUI' not in txt:
-        raise AssertionError(f"missing GUI title 'RazOS GUI'\n--- VGA ---\n{txt}")
+    if 'RazOS Terminal' not in txt:
+        raise AssertionError(f"missing GUI title 'RazOS Terminal'\n--- VGA ---\n{txt}")
     if 'RazOS shell' not in txt:
         raise AssertionError(f"missing shell banner 'RazOS shell'\n--- VGA ---\n{txt}")
     save_vga(lines)
@@ -319,8 +331,19 @@ QPID=$!
 # Give QEMU a moment to start listening
 sleep 1
 
+# Locate kernel g_ShadowCells for the framebuffer-mode dump fallback.
+SHADOW_ARG=0
+KELF="$(dirname "$IMG")/kernel/kernel.elf"
+if command -v nm >/dev/null 2>&1 && [[ -f "$KELF" ]]; then
+  SHADOW_HEX="$(nm "$KELF" 2>/dev/null | grep ' g_ShadowCells$' | awk '{print $1}')"
+  if [[ -n "$SHADOW_HEX" ]]; then
+    SHADOW_ARG="0x$SHADOW_HEX"
+    echo "Shadow frame at $SHADOW_ARG (fallback if text buffer is unreadable)"
+  fi
+fi
+
 set +e
-"$PYTHON" "$PY_NATIVE" 127.0.0.1 "$MON_PORT" "$VGA_NATIVE" "$BOOT_TIMEOUT" "$CMD_TIMEOUT"
+"$PYTHON" "$PY_NATIVE" 127.0.0.1 "$MON_PORT" "$VGA_NATIVE" "$BOOT_TIMEOUT" "$CMD_TIMEOUT" "$SHADOW_ARG"
 RC=$?
 set -e
 

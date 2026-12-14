@@ -13,6 +13,8 @@
 #include <drivers/mouse.h>
 #include <drivers/mouse.h>
 #include <drivers/framebuffer.h>
+#include <drivers/input.h>
+#include <drivers/usb.h> // usb_poll_hid() cooperative HID polling hook
 #include <arch/i686/vga_text.h>
 
 uint32_t keyboard_termios_flags(void);
@@ -435,6 +437,9 @@ void __attribute__((cdecl)) i686_Syscall_Handler(Registers* regs)
             break;
 
         case SYS_YIELD:
+            // Cooperative HID polling point (GUI/fbtest/shell poll loops
+            // yield constantly): give USB HID one bounded poll per yield.
+            usb_poll_hid();
             // Write the return value before dispatching: Dispatch rewrites
             // regs for the next task, and SaveContext must capture eax=0 for
             // this task when it is later resumed.
@@ -994,6 +999,38 @@ void __attribute__((cdecl)) i686_Syscall_Handler(Registers* regs)
                 }
             }
             regs->eax = (uint32_t)rc;
+            break;
+        }
+
+        case SYS_FB_TEXT:
+        {
+            // Text-frame presentation into the framebuffer. Cells are copied
+            // into a static kernel buffer (the kernel stack is too small for a
+            // full frame); the framebuffer driver renders them with the VGA
+            // font. Safe like SYS_PRESENT_FRAME (preemption deferred, 1 CPU).
+            static unsigned short kcells[2048];
+            SyscallFbText t;
+            if (copy_from_user(&t, (const void*)(uintptr_t)arg1, sizeof(t)) != 0)
+            { regs->eax = (uint32_t)-1; break; }
+            int total = t.cols * t.rows;
+            if (t.cells == NULL || t.cols <= 0 || t.rows <= 0 || t.cols > 256 ||
+                total <= 0 || total > (int)(sizeof(kcells) / sizeof(kcells[0])) ||
+                !user_range_ok(t.cells, (uint32_t)total * 2u) ||
+                copy_from_user(kcells, t.cells, (uint32_t)total * 2u) != 0)
+            { regs->eax = (uint32_t)-1; break; }
+            regs->eax = (uint32_t)fb_present_text(kcells, t.cols, t.rows, t.scale,
+                                                 t.cursor_x, t.cursor_y, t.cursor_visible);
+            break;
+        }
+
+        case SYS_INPUT_NEXT:
+        {
+            InputEvent* out = (InputEvent*)(uintptr_t)arg1;
+            if (out == NULL || !user_range_ok(out, sizeof(*out))) { regs->eax = (uint32_t)-1; break; }
+            InputEvent ev;
+            if (input_next(&ev) == 0) { regs->eax = 0; break; } // queue empty
+            if (copy_to_user(out, &ev, sizeof(ev)) != 0) { regs->eax = (uint32_t)-1; break; }
+            regs->eax = 1;
             break;
         }
 

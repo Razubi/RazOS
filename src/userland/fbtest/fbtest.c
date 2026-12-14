@@ -165,21 +165,22 @@ int main(int argc, char** argv, char** envp)
            info.fb_active, info.mode_set, info.width, info.height,
            info.bpp, info.pitch);
 
-    if (!info.mode_set)
+    // Always enable ourselves (mode 0 = 1024x768x32): even if the GUI
+    // already set a mode, enabling makes this task the pointer owner
+    // (SYS_MOUSE is gated to the framebuffer enabler) and maps the LFB
+    // into this task's page directory.
+    if (fb_enable(0) != 0)
     {
-        if (fb_enable(0) != 0)
-        {
-            printf("fbtest: fb_enable failed (no VBE framebuffer?)\n");
-            return 1;
-        }
-        memset(&info, 0, sizeof(info));
-        if (fb_info(&info) != 0 || !info.fb_active || !info.mode_set)
-        {
-            printf("fbtest: framebuffer not active after enable\n");
-            return 1;
-        }
-        printf("fbtest: framebuffer enabled; Ctrl+Q to exit\n");
+        printf("fbtest: fb_enable failed (no VBE framebuffer?)\n");
+        return 1;
     }
+    memset(&info, 0, sizeof(info));
+    if (fb_info(&info) != 0 || !info.fb_active || !info.mode_set)
+    {
+        printf("fbtest: framebuffer not active after enable\n");
+        return 1;
+    }
+    printf("fbtest: framebuffer enabled; Ctrl+Q to exit\n");
     // --- From here on the display is graphics: no printf. ---
 
     int width = info.width > 0 ? info.width : FB_W;

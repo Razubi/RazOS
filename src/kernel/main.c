@@ -18,7 +18,6 @@ extern void _init();
 extern uint32_t __end;
 
 void task_boot(void* arg);
-void task_two(void* arg);
 
 void task_boot(void* arg)
 {
@@ -47,42 +46,6 @@ void task_boot(void* arg)
 
     // the far jump transfers control away, so this never returns to the scheduler
     Scheduler_Dispatch();
-}
-
-void task_two(void* arg)
-{
-    // This task runs at ring 3, so it may not touch hardware directly.
-    // Everything goes through int 0x80. It yields between iterations so the
-    // scheduler can round-robin it with the loaded user program.
-    static const char* const msgs[] = {
-        "[TASK2] iteration 0\n", "[TASK2] iteration 1\n",
-        "[TASK2] iteration 2\n", "[TASK2] iteration 3\n",
-        "[TASK2] iteration 4\n", "[TASK2] iteration 5\n",
-        "[TASK2] iteration 6\n", "[TASK2] iteration 7\n",
-    };
-
-    for (int i = 0; i < 8; i++)
-    {
-        const char* msg = msgs[i];
-        int len = 0;
-        while (msg[len])
-            len++;
-
-        int ret;
-        __asm__ volatile("int $0x80"
-                         : "=a"(ret)
-                         : "a"(SYS_WRITE), "b"(FD_DEBUG), "c"(msg), "d"(len)
-                         : "memory");
-        (void)ret;
-
-        // SYS_YIELD -> switch to the next ready task
-        __asm__ volatile("int $0x80" : : "a"(SYS_YIELD) : "memory");
-    }
-
-    // SYS_EXIT -> the kernel drops this task and dispatches the next one
-    __asm__ volatile("int $0x80" : : "a"(SYS_EXIT));
-
-    for (;;);
 }
 
 void start(BootParams* bootParams)
@@ -141,18 +104,10 @@ void start(BootParams* bootParams)
             }
         }
     }
-    // task_two runs as a ring-3 demo task in its own address space.
-    int t2 = Scheduler_AddUserTask(task_two, 0);
-    if (t2 >= 0)
-    {
-        uint32_t dir = paging_create_address_space();
-        if (dir != 0)
-        {
-            Scheduler_SetTaskAddressSpace(t2, dir);
-            Scheduler_MapUserStack(t2);
-        }
-        Scheduler_SetTaskName(t2, "worker");
-    }
+    // NOTE: the old ring-3 "task_two" demo task was removed: its code lives
+    // in the supervisor-only kernel image, so it faulted on its first
+    // instruction and destabilized scheduling. The GUI is the only
+    // long-lived user task besides programs it spawns.
 
     Scheduler_Dispatch();
 }

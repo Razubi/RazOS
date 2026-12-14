@@ -46,6 +46,16 @@
 #define SYS_FB_INFO     38
 #define SYS_FB_ENABLE   39
 #define SYS_FB_BLIT     40
+#define SYS_FB_TEXT     41
+// NOTE: spec asked for 41 after FB_BLIT(40), but 41 is already SYS_FB_TEXT;
+// INPUT_NEXT takes the next free number 42 to avoid renumbering the ABI.
+#define SYS_INPUT_NEXT  42
+
+// Framebuffer modes for SYS_FB_ENABLE (arg1). FB_MODE_OFF restores the
+// text console.
+#define FB_MODE_1024x768x32 0
+#define FB_MODE_1280x720x32 1
+#define FB_MODE_OFF         (-1)
 
 // Mouse event snapshot (SYS_MOUSE). x/y are text-cell coordinates (80x25).
 typedef struct {
@@ -58,6 +68,30 @@ typedef struct {
     int pressed;  // bit mask (same bits as buttons): went down since last poll
     int released; // bit mask (same bits as buttons): went up since last poll
 } SyscallMouseEvent;
+
+// Unified input event (SYS_INPUT_NEXT, arg1 = InputEvent*). Returns 1 when
+// an event was filled, 0 when the queue is empty, -1 on a bad pointer.
+// seq increments per event; ticks = Scheduler_GetTicks() at enqueue.
+#define INPUT_EVENT_KEY   1  // key = byte delivered to the keyboard ring
+                             // (incl. sentinels >= 0x80, e.g. wheel/extended)
+#define INPUT_EVENT_MOUSE 2  // snapshot after a mouse packet: x/y absolute
+                             // cells, dx/dy raw counts of that packet
+                             // (dy positive = down), wheel delta, buttons
+                             // level + this-packet pressed/released edges
+typedef struct {
+    uint32_t seq;
+    uint32_t ticks;
+    int type;     // INPUT_EVENT_*
+    int x;
+    int y;
+    int dx;
+    int dy;
+    int wheel;
+    int buttons;  // bit0=left, bit1=right, bit2=middle
+    int pressed;  // edge mask from that packet (same bits as buttons)
+    int released; // edge mask from that packet
+    int key;      // INPUT_EVENT_KEY only: delivered byte
+} InputEvent;
 
 // Full 80x25 text frame for SYS_PRESENT_FRAME (arg1 = SyscallFrame*).
 // Cell packing (little-endian): low byte = char, high byte = VGA attr.
@@ -101,6 +135,22 @@ typedef struct {
     int h;
     const uint32_t* pixels;
 } SyscallFbBlit;
+
+// Text-frame presentation for SYS_FB_TEXT (arg1 = SyscallFbText*). Renders a
+// cols x rows grid of VGA text cells (low byte = char, high byte = VGA attr)
+// into the active framebuffer using the VGA 8x16 font, each cell scaled by
+// `scale` (1 = 8x16 px, 2 = 16x32 px, ...). cursor_x/cursor_y are cell
+// coordinates; cursor_visible swaps that cell's colors (block cursor).
+// Requires a framebuffer mode set via SYS_FB_ENABLE.
+typedef struct {
+    const unsigned short* cells;
+    int cols;
+    int rows;
+    int scale;
+    int cursor_x;
+    int cursor_y;
+    int cursor_visible;
+} SyscallFbText;
 
 // Window size for TIOCGWINSZ/TIOCSWINSZ ioctls on terminal-session fds.
 #define TIOCGWINSZ 0x5413

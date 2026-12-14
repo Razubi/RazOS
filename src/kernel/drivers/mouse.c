@@ -4,7 +4,9 @@
 #include <arch/i686/irq.h>
 #include <arch/i686/i8259.h>
 #include <arch/i686/vga_text.h>
+#include <drivers/framebuffer.h>
 #include <drivers/keyboard.h>
+#include <drivers/input.h>
 #include <debug.h>
 
 #define MODULE "MOUSE"
@@ -152,12 +154,25 @@ static void mouse_process_packet(void)
             g_LastWheelByte = g_Packet[3];
     }
 
+    mouse_feed_relative(dx, dyScreen, wheel, buttons);
+}
+
+// Shared tail for every relative-motion source (PS/2 here, USB HID via
+// usb_poll_hid): pending accumulators, this-packet button edges, scaled
+// absolute cell position, wheel sentinel policy, and the unified input
+// queue MOUSE event (post-update snapshot, raw per-packet dx/dy/wheel).
+void mouse_feed_relative(int dx, int dy, int wheel, int buttons)
+{
+    buttons &= 0x07;
+    // This-packet edges (also accumulated since last poll, bits 0..2 only).
+    int pressed = (buttons & ~g_Buttons) & 0x07;
+    int released = (~buttons & g_Buttons) & 0x07;
+
     g_PendDx += dx;
-    g_PendDy += dyScreen;
+    g_PendDy += dy;
     g_PendWheel += wheel;
-    // Accumulate button edges since last poll (bits 0..2 only).
-    g_PendPressed |= (buttons & ~g_Buttons) & 0x07;
-    g_PendReleased |= (~buttons & g_Buttons) & 0x07;
+    g_PendPressed |= pressed;
+    g_PendReleased |= released;
     g_Buttons = buttons;
     g_Dirty = 1;
 
@@ -165,17 +180,27 @@ static void mouse_process_packet(void)
     // host pixels; a native 720x400 text cell is 9x16 px, so divide by
     // cell size to make the pointer track the host cursor 1:1 at native
     // window size (a divisor of 3 made it race ahead of the hand).
+    // In framebuffer mode the GUI presents 16x32 px cells on 1280x720,
+    // so use those dimensions and the GUI's 22-row extent instead.
+    int cellW = 9, cellH = 16, maxY = 24;
+    if (fb_is_mode_set())
+    {
+        cellW = 16;
+        cellH = 32;
+        maxY = 21;
+    }
+
     g_ScaleX += dx;
-    while (g_ScaleX >= 9) { g_X++; g_ScaleX -= 9; }
-    while (g_ScaleX <= -9) { g_X--; g_ScaleX += 9; }
+    while (g_ScaleX >= cellW) { g_X++; g_ScaleX -= cellW; }
+    while (g_ScaleX <= -cellW) { g_X--; g_ScaleX += cellW; }
     if (g_X < 0) g_X = 0;
     if (g_X > 79) g_X = 79;
 
-    g_ScaleY += dyScreen;
-    while (g_ScaleY >= 16) { g_Y++; g_ScaleY -= 16; }
-    while (g_ScaleY <= -16) { g_Y--; g_ScaleY += 16; }
+    g_ScaleY += dy;
+    while (g_ScaleY >= cellH) { g_Y++; g_ScaleY -= cellH; }
+    while (g_ScaleY <= -cellH) { g_Y--; g_ScaleY += cellH; }
     if (g_Y < 0) g_Y = 0;
-    if (g_Y > 24) g_Y = 24;
+    if (g_Y > maxY) g_Y = maxY;
 
     if (wheel != 0)
     {
@@ -187,6 +212,8 @@ static void mouse_process_packet(void)
             keyboard_enqueue_byte(wheel > 0 ? KEYCODE_WHEEL_UP : KEYCODE_WHEEL_DOWN);
         g_Dirty = 1;
     }
+
+    input_enqueue_mouse(g_X, g_Y, dx, dy, wheel, g_Buttons, pressed, released);
 }
 
 void mouse_irq_handler(Registers* regs)

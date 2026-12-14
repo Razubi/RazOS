@@ -21,3 +21,9 @@ void mouse_irq_handler(Registers* regs);
 // since the last poll; both are cleared by the poll. out->buttons remains the
 // currently-held state.
 int mouse_poll(SyscallMouseEvent* out);
+
+// Feed a relative mouse motion sample (raw counts, dy positive = down,
+// wheel positive = toward older lines) from a non-PS/2 source (USB HID).
+// Updates the same pending deltas, edges, absolute cell position and
+// polling snapshot as the PS/2 path. Safe to call from syscall/poll context.
+void mouse_feed_relative(int dx, int dy, int wheel, int buttons);

@@ -127,12 +127,15 @@ int VFS_TerminalSetWinsize(fd_t fd, uint16_t cols, uint16_t rows);
 // Kernel-side ioctl dispatcher for terminal fds: TIOCGWINSZ/TIOCSWINSZ
 // and TCGETS/TCSETS (arg points to a VFS_WinSize / uint32_t termios flags
 // in kernel space; the syscall layer copies to/from user). TCGETS returns
-// the stored flags (raw: ICANON/TECHO/TISIG all clear by default); TCSETS
-// stores the masked flags for introspection -- the kernel read/write path
-// is always a raw byte stream and never does canonical processing,
-// echo or signal generation, terminal session or not. Returns 0 on
-// success, -1 if `fd` is not a terminal fd or the request is unsupported
-// (caller should fall back to its existing handling, e.g. fd 0 keyboard).
+// the stored flags (default 0 = raw); TCSETS stores the masked flags
+// (ICANON|TECHO|TISIG) and they take effect on the master->slave write
+// path in VFS_Write: TECHO echoes into the peer pipe, ICANON line-buffers
+// until '\n'/Ctrl+D (erase edits, Ctrl+C discards), TISIG turns Ctrl+C
+// into SIGINT to the recorded slave pid (Scheduler_SendSignal). Slave
+// reads and ordinary pipes are never disciplined, and flags==0 keeps the
+// historical raw byte-stream behavior. Returns 0 on success, -1 if `fd`
+// is not a terminal fd or the request is unsupported (caller should fall
+// back to its existing handling, e.g. fd 0 keyboard).
 int VFS_Ioctl(fd_t fd, unsigned long request, void* arg);
 
 // Copy the parent process's FD table into a freshly spawned child's slot

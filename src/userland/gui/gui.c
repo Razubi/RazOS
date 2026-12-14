@@ -12,19 +12,24 @@
 #include <string.h>
 #include <signal.h>
 
-#define WIN_X0 6
-#define WIN_X1 73
-#define WIN_TOP 2
-#define WIN_BOT 21
-#define VIEW_TOP 3
-#define VIEW_BOT 19
+// Layout: an 80x22 text grid presented at 2x (16x32 px per cell) on the
+// 1280x720 framebuffer. Design blends macOS (top menubar, traffic lights,
+// dock), Windows 11 (centered title, right-side close, taskbar) and
+// Parrot OS (dark hacker theme, green accent).
+#define WIN_X0 0
+#define WIN_X1 79
+#define WIN_TOP 1
+#define WIN_BOT 20
+#define VIEW_TOP 2
+#define VIEW_BOT 18
 #define VIEW_ROWS (VIEW_BOT - VIEW_TOP + 1)
-#define STATUS_Y 20
-#define SB_X 70
-#define CLOSE_X0 70
-#define CLOSE_X1 72
+#define STATUS_Y 19
+#define SB_X 76
+#define CLOSE_X0 76
+#define CLOSE_X1 78
 #define TERM_W (SB_X - 1 - (WIN_X0 + 2) + 1)
 #define TERM_MAX_LINES 200
+#define SCREEN_ROWS 22
 
 typedef struct {
     char ch;
@@ -76,7 +81,12 @@ static int damage_any(void)
 }
 
 static int g_MouseX = 40;
-static int g_MouseY = 12;
+static int g_MouseY = 10;
+
+// Framebuffer presentation: when g_FbMode is set the GUI renders its text
+// grid as pixels at 1280x720 (2x scale) instead of the VGA text console.
+static int g_FbMode = 0;
+static int g_FbTextUnavailable = 0;
 
 static int g_ShellPid = -1;
 static int g_ShellDead = 0;
@@ -440,7 +450,7 @@ static void frame_fill(ScreenCell frame[25][80], int row, int col, int count, ch
 
 static void frame_puts(ScreenCell frame[25][80], int row, int col, const char* s, unsigned char attr)
 {
-    for (int i = 0; s[i] && col + i < TERM_W; i++)
+    for (int i = 0; s[i] && col + i < 80; i++)
         frame_put(frame, row, col + i, s[i], attr);
 }
 
@@ -455,38 +465,59 @@ static SyscallFrame g_SysFrame;
 
 static void compose_chrome(ScreenCell frame[25][80])
 {
-    // Desktop background.
+    // Desktop background: pure black (dark theme).
     for (int y = 0; y < 25; y++)
         for (int x = 0; x < 80; x++)
         {
             frame[y][x].ch = ' ';
-            frame[y][x].attr = 0x17; // blue desktop background
+            frame[y][x].attr = 0x00;
         }
 
-    // Window body.
-    for (int y = WIN_TOP; y <= WIN_BOT; y++)
-        frame_fill(frame, y, WIN_X0, WIN_X1 - WIN_X0 + 1, ' ', 0x70);
+    // --- Top menubar (macOS-style strip) ---
+    for (int x = 0; x < 80; x++)
+        frame_put(frame, 0, x, ' ', 0x0F);
+    frame_puts(frame, 0, 1, "RazOS", 0x0A);  // green brand mark
+    frame_puts(frame, 0, 8, "Terminal", 0x0F);
+    frame_puts(frame, 0, 18, "Shell", 0x08);
+    frame_puts(frame, 0, 25, "Files", 0x08);
+    frame_puts(frame, 0, 32, "View", 0x08);
+    frame_puts(frame, 0, 68, "Ctrl+Q quit", 0x08);
 
-    // Title bar: solid blue strip across the full top border, title at the
-    // left, close button flush against the right corner.
-    frame_fill(frame, WIN_TOP, WIN_X0, WIN_X1 - WIN_X0 + 1, ' ', 0x1F);
-    frame_put(frame, WIN_TOP, WIN_X0, (char)0xDA, 0x1F);
-    frame_put(frame, WIN_TOP, WIN_X1, (char)0xBF, 0x1F);
-    frame_puts(frame, WIN_TOP, WIN_X0 + 2, " RazOS GUI", 0x1F);
-    frame_puts(frame, WIN_TOP, CLOSE_X0, "[X]", 0x4F);
+    // --- Window title bar ---
+    // Dark gray strip: traffic lights (macOS, left), centered title
+    // (Windows 11), close button (right).
+    for (int x = WIN_X0; x <= WIN_X1; x++)
+        frame_put(frame, WIN_TOP, x, ' ', 0x8F);
+    frame_put(frame, WIN_TOP, WIN_X0, (char)0xDA, 0x8F); // top-left corner
+    frame_put(frame, WIN_TOP, WIN_X1, (char)0xBF, 0x8F); // top-right corner
+    frame_put(frame, WIN_TOP, 2, (char)0x07, 0x8C);      // red dot
+    frame_put(frame, WIN_TOP, 4, (char)0x07, 0x8E);      // yellow dot
+    frame_put(frame, WIN_TOP, 6, (char)0x07, 0x8A);      // green dot
+    frame_puts(frame, WIN_TOP, 33, "RazOS Terminal", 0x8F);
+    frame_puts(frame, WIN_TOP, CLOSE_X0, "[X]", 0x8C);
 
-    // Side borders (terminal/status fills overwrite the interior).
-    for (int y = VIEW_TOP; y <= VIEW_BOT; y++)
+    // Side borders.
+    for (int y = VIEW_TOP; y <= WIN_BOT - 1; y++)
     {
-        frame_put(frame, y, WIN_X0, (char)0xB3, 0x70);
-        frame_put(frame, y, WIN_X1, (char)0xB3, 0x70);
+        frame_put(frame, y, WIN_X0, (char)0xB3, 0x08);
+        frame_put(frame, y, WIN_X1, (char)0xB3, 0x08);
     }
 
     // Bottom border.
-    frame_put(frame, WIN_BOT, WIN_X0, (char)0xC0, 0x70);
+    frame_put(frame, WIN_BOT, WIN_X0, (char)0xC0, 0x08);
     for (int x = WIN_X0 + 1; x < WIN_X1; x++)
-        frame_put(frame, WIN_BOT, x, (char)0xC4, 0x70);
-    frame_put(frame, WIN_BOT, WIN_X1, (char)0xD9, 0x70);
+        frame_put(frame, WIN_BOT, x, (char)0xC4, 0x08);
+    frame_put(frame, WIN_BOT, WIN_X1, (char)0xD9, 0x08);
+
+    // --- Bottom dock / taskbar (Windows-style strip, Parrot green accent) ---
+    for (int x = 0; x < 80; x++)
+        frame_put(frame, SCREEN_ROWS - 1, x, ' ', 0x80);
+    frame_puts(frame, SCREEN_ROWS - 1, 1, " RazOS ", 0x2F); // green pill
+    frame_puts(frame, SCREEN_ROWS - 1, 9, "Terminal", 0x8F);
+    frame_puts(frame, SCREEN_ROWS - 1, 19, "shell", 0x88);
+    frame_puts(frame, SCREEN_ROWS - 1, 26, "mico", 0x88);
+    frame_puts(frame, SCREEN_ROWS - 1, 32, "files", 0x88);
+    frame_puts(frame, SCREEN_ROWS - 1, 68, "1280x720", 0x88);
 }
 
 static void compose_terminal(ScreenCell frame[25][80], int viewTop)
@@ -525,9 +556,9 @@ static void compose_scrollbar(ScreenCell frame[25][80])
     for (int r = 0; r < trackH; r++)
     {
         if (r >= thumbStart && r < thumbStart + thumbSize)
-            frame_put(frame, VIEW_TOP + r, SB_X, (char)0xDB, 0x4F);
+            frame_put(frame, VIEW_TOP + r, SB_X, (char)0xDB, 0x2F); // green thumb
         else
-            frame_put(frame, VIEW_TOP + r, SB_X, (char)0xB3, 0x78);
+            frame_put(frame, VIEW_TOP + r, SB_X, (char)0xB0, 0x08); // dim track
     }
 }
 
@@ -539,9 +570,9 @@ static void compose_status(ScreenCell frame[25][80])
             ? "[shell exited]  Ctrl+Q or click [X] to quit"
             : "Wheel: scroll   Drag scrollbar   Ctrl+Q: quit");
     int width = WIN_X1 - WIN_X0 - 1;
-    frame_fill(frame, STATUS_Y, WIN_X0 + 1, width, ' ', 0x07);
+    frame_fill(frame, STATUS_Y, WIN_X0 + 1, width, ' ', 0x00);
     for (int i = 0; i + 1 < width && msg[i]; i++)
-        frame_put(frame, STATUS_Y, WIN_X0 + 2 + i, msg[i], 0x07);
+        frame_put(frame, STATUS_Y, WIN_X0 + 2 + i, msg[i], 0x0A); // green status
 }
 
 // Fallback when SYS_PRESENT_FRAME is unavailable (present_frame() == -1,
@@ -634,17 +665,44 @@ static void draw(void)
     int cursorVisible = (!g_ShellDead && curScreenRow >= VIEW_TOP && curScreenRow <= VIEW_BOT &&
                          curScreenCol >= WIN_X0 + 2 && curScreenCol < SB_X);
 
+    // Pack the composed grid into the text-cell frame (char | attr<<8).
+    for (int y = 0; y < 25; y++)
+        for (int x = 0; x < 80; x++)
+            g_SysFrame.cells[y * 80 + x] = (unsigned short)(
+                (unsigned char)(g_Frame[y][x].ch ? g_Frame[y][x].ch : ' ') |
+                ((unsigned short)g_Frame[y][x].attr << 8));
+    g_SysFrame.cursor_x = cursorVisible ? curScreenCol : 0;
+    g_SysFrame.cursor_y = cursorVisible ? curScreenRow : 0;
+    g_SysFrame.cursor_visible = cursorVisible;
+
+    // Graphics mode: render the grid as pixels via the kernel font
+    // (2x scale = 16x32 px per cell on 1280x720). The VGA text buffer is
+    // kept in sync too (cheap) so debuggers and smoke tests can read it.
+    if (g_FbMode && !g_FbTextUnavailable)
+    {
+        SyscallFbText t;
+        t.cells = g_SysFrame.cells;
+        t.cols = 80;
+        t.rows = SCREEN_ROWS;
+        t.scale = 2;
+        t.cursor_x = curScreenCol;
+        t.cursor_y = curScreenRow;
+        t.cursor_visible = cursorVisible;
+
+        int rc = fb_text(&t);
+        if (rc == 0)
+        {
+            if (!g_PresentUnavailable && present_frame(&g_SysFrame) < 0)
+                g_PresentUnavailable = 1;
+            damage_clear();
+            g_FrameValid = 1;
+            return;
+        }
+        g_FbTextUnavailable = 1; // fall back to the text-mode presenter
+    }
+
     if (!g_PresentUnavailable)
     {
-        for (int y = 0; y < 25; y++)
-            for (int x = 0; x < 80; x++)
-                g_SysFrame.cells[y * 80 + x] = (unsigned short)(
-                    (unsigned char)(g_Frame[y][x].ch ? g_Frame[y][x].ch : ' ') |
-                    ((unsigned short)g_Frame[y][x].attr << 8));
-        g_SysFrame.cursor_x = cursorVisible ? curScreenCol : 0;
-        g_SysFrame.cursor_y = cursorVisible ? curScreenRow : 0;
-        g_SysFrame.cursor_visible = cursorVisible;
-
         int rc = present_frame(&g_SysFrame);
         if (rc >= 0)
         {
@@ -678,6 +736,7 @@ static int start_shell(void)
 
     int savedIn = dup(0);
     int savedOut = dup(1);
+    int savedErr = dup(2); // stderr is routed to the terminal as well
     if (savedIn < 0 || savedOut < 0)
     {
         // Without saved copies we cannot restore our own stdin/stdout after
@@ -696,6 +755,13 @@ static int start_shell(void)
 
     dup2(inPipe[0], 0);
     dup2(outPipe[1], 1);
+    if (savedErr >= 0)
+        dup2(outPipe[1], 2); // children's stderr shows up in the terminal too
+    // The slave ends now live on fd 0/1; close the originals before spawn
+    // so the child does not inherit redundant open fds (the inherited
+    // table is only 16 entries and shell children need room to dup/pipe).
+    close(inPipe[0]);
+    close(outPipe[1]);
 
     char* argv[2];
     argv[0] = "shell";
@@ -704,6 +770,7 @@ static int start_shell(void)
 
     if (savedIn >= 0) { dup2(savedIn, 0); close(savedIn); }
     if (savedOut >= 0) { dup2(savedOut, 1); close(savedOut); }
+    if (savedErr >= 0) { dup2(savedErr, 2); close(savedErr); }
     close(inPipe[0]);
     close(outPipe[1]);
 
@@ -735,6 +802,16 @@ static void stop_shell(void)
 int main(int argc, char** argv, char** envp)
 {
     (void)argc; (void)argv; (void)envp;
+
+    // Prefer the 1280x720 pixel framebuffer; fall back to the VGA text
+    // console when the display does not support it (or the syscall is
+    // missing from an older kernel).
+    {
+        SyscallFbInfo fbi;
+        if (fb_info(&fbi) == 0 && fbi.fb_active &&
+            fb_enable(FB_MODE_1280x720x32) == 0)
+            g_FbMode = 1;
+    }
 
     term_clear_all();
 
@@ -876,12 +953,18 @@ int main(int argc, char** argv, char** envp)
             }
         }
 
-        // 3) Drain all pending mouse events (latest position wins; button
-        //    transitions and wheel deltas are applied per event).
+        // 3) Drain pending mouse events from the unified input queue
+        //    (latest position wins; button transitions and wheel deltas
+        //    applied per event). KEY events are drained and ignored here:
+        //    keyboard bytes still arrive via the stdin path above, which
+        //    forwards them to the shell. SYS_MOUSE remains for fbtest,
+        //    which the kernel gates to the framebuffer owner.
         int mouseMoved = 0;
-        SyscallMouseEvent ev;
-        while (mouse_read(&ev) > 0)
+        InputEvent ev;
+        while (input_next(&ev) > 0)
         {
+            if (ev.type != INPUT_EVENT_MOUSE)
+                continue;
             // Position authority is the kernel's absolute cell position
             // (ev.x/ev.y, accumulated there from raw counts with clamping).
             // Re-deriving position from deltas in the GUI duplicated that
@@ -965,6 +1048,8 @@ int main(int argc, char** argv, char** envp)
     }
 
     stop_shell();
+    if (g_FbMode)
+        fb_enable(FB_MODE_OFF); // restore the text console
     printf("\x1b[0m\x1b[H");
     return 0;
 }

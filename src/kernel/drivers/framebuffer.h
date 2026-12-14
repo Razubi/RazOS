@@ -8,9 +8,7 @@
 
 #define FB_BPP          32
 
-// Supported modes.
-#define FB_MODE_1024x768x32 0
-#define FB_MODE_1280x720x32 1
+// Supported modes (FB_MODE_* live in syscall.h, shared with userland).
 
 // Probe DISPI ports + PCI BAR0 for the linear framebuffer base. Idempotent.
 // Returns 1 when a VBE display + LFB base were found, else 0.
@@ -45,3 +43,10 @@ void fb_fill_rect(int x, int y, int w, int h, uint32_t color);
 // Blit a w*h row-major kernel pixel buffer at (x, y), clipped to the screen
 // (negative x/y clip into the source). Returns 0 on success, -1 on error.
 int fb_blit(int x, int y, int w, int h, const uint32_t* pixels);
+
+// Render a cols x rows grid of VGA text cells (char | attr<<8) into the
+// framebuffer with the VGA 8x16 font, scaled by `scale` px per font pixel.
+// Requires fb_enable() to have succeeded (the font is captured then).
+// Returns 0 on success, -1 if the mode is not set or no font was captured.
+int fb_present_text(const unsigned short* cells, int cols, int rows, int scale,
+                    int cursor_x, int cursor_y, int cursor_visible);

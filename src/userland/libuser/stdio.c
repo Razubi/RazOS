@@ -450,6 +450,42 @@ int fclose(FILE* stream)
     return r < 0 ? EOF : 0;
 }
 
+// Wrap an already-open descriptor in a FILE* (mode only selects binary/text,
+// which makes no difference on RazOS). The descriptor is closed by fclose().
+FILE* fdopen(int fd, const char* mode)
+{
+    (void)mode;
+    if (fd < 0)
+        return (FILE*)0;
+    FILE* f = 0;
+    for (int i=0;i<8;i++){ if(!g_file_used[i]){ g_file_used[i]=1; f=&g_file_pool[i]; break; } }
+    if (!f)
+        return (FILE*)0;
+    f->fd = fd;
+    return f;
+}
+
+// Streams are unbuffered descriptors, so seeking is a plain lseek().
+int fseek(FILE* stream, long offset, int whence)
+{
+    if (!stream)
+        return -1;
+    return lseek(stream->fd, offset, whence) < 0 ? -1 : 0;
+}
+
+long ftell(FILE* stream)
+{
+    if (!stream)
+        return -1;
+    return (long)lseek(stream->fd, 0, SEEK_CUR);
+}
+
+void rewind(FILE* stream)
+{
+    if (stream)
+        (void)lseek(stream->fd, 0, SEEK_SET);
+}
+
 size_t fread(void* ptr, size_t size, size_t nmemb, FILE* stream)
 {
     if (!stream || !ptr || size == 0 || nmemb == 0)

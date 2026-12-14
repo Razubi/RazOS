@@ -59,7 +59,14 @@ Source of truth:
 | 32 | `SYS_SIGPROCMASK` | `set, how, old_out` | 0 / -1 | `how`: `SIG_BLOCK(0)`/`SIG_UNBLOCK(1)`/`SIG_SETMASK(2)`; `SIGKILL`/`SIGSTOP` unblockable |
 | 33 | `SYS_IOCTL` | `fd(0), request, argp` | 0 / -1 | Termios `TCGETS`/`TCSETS` on console input; `ICANON`/`TECHO`/`TISIG` flags |
 | 34 | `SYS_BRK` | `new_break` | old_break / -1 | Adjust process heap break; returns current break when `new_break == 0`; bounds-checked `[USER_HEAP_BASE, USER_HEAP_MAX]` minus user-stack guard |
-| 35 | `SYS_MOUSE` | `out` | 1 if event / 0 | `SyscallMouseEvent` - x/y cell coords, dx/dy, wheel, buttons (bit0=left, bit1=right, bit2=middle); -1 err |
+| 35 | `SYS_MOUSE` | `out` | 1 if event / 0 | `SyscallMouseEvent` - x/y cell coords, dx/dy, wheel, buttons (bit0=left, bit1=right, bit2=middle), pressed/released edge masks; -1 err. While a framebuffer mode is set, only the enabling task receives events |
+| 36 | `SYS_PRESENT_FRAME` | `frame` | 0 / -1 | `SyscallFrame` - 80x25 text cells (char\|attr<<8) + hardware cursor; kernel diff-copies to VGA text memory |
+| 37 | `SYS_TERMINAL_SESSION` | `req` | 0 / -1 | `SyscallTerminalSession` - mark a pipe pair as a PTY-like terminal session (winsize + termios flags; line discipline in VFS) |
+| 38 | `SYS_FB_INFO` | `out` | 0 / -1 | `SyscallFbInfo` - framebuffer geometry/active/mode_set |
+| 39 | `SYS_FB_ENABLE` | `mode` | 0 / -1 | 0=1024x768x32, 1=1280x720x32, -1=disable + restore text |
+| 40 | `SYS_FB_BLIT` | `blit` | 0 / -1 | `SyscallFbBlit` - copy w*h `0x00RRGGBB` pixels (clipped) |
+| 41 | `SYS_FB_TEXT` | `text` | 0 / -1 | `SyscallFbText` - render a cols x rows text-cell grid into the framebuffer with the captured VGA font |
+| 42 | `SYS_INPUT_NEXT` | `out` | 1 if event / 0 | `InputEvent` - unified queue (KEY=1 byte/sentinel, MOUSE=2 snapshot with seq/ticks); PS/2 and USB HID producers |
 
 ## Data structures
 
@@ -69,6 +76,10 @@ Defined in `src/libs/syscall/syscall.h`:
 - `SyscallProcInfo` - pid, ppid, state, isUser, name
 - `SyscallDirent` - name, size, isDir
 - `SyscallMouseEvent` - mouse position (x,y in 80x25 cells), dx,dy, wheel, buttons
+- `SyscallFrame` - 2000 packed text cells + cursor for `SYS_PRESENT_FRAME`
+- `SyscallTerminalSession` / `SyscallWinSize` - terminal-session marking and `TIOCGWINSZ`/`TIOCSWINSZ`
+- `SyscallFbInfo` / `SyscallFbBlit` / `SyscallFbText` - framebuffer query, pixel blit, text-grid render
+- `InputEvent` - unified input queue event (`seq`, `ticks`, `type`, position/deltas/wheel/buttons/edges, `key`)
 - `SyscallSigFrame` - saved user registers for signal delivery / `SYS_SIGRETURN`
 
 ## Flags / constants

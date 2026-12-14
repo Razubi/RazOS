@@ -791,7 +791,7 @@ static void draw(void)
                 printf("\x1b[44;37;1m %s", g_Help[row]);
                 printf("\x1b[K\x1b[0m");
             }
-            else if (g_Help[row] != 0)
+            else if (row < (int)(sizeof(g_Help) / sizeof(g_Help[0])) && g_Help[row] != 0)
             {
                 printf(" %s\x1b[K", g_Help[row]);
             }

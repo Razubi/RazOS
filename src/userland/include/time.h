@@ -6,7 +6,24 @@ typedef uint32_t clock_t;
 
 #define CLOCKS_PER_SEC 100
 
+// Broken-down time (UTC; RazOS has no timezone database).
+struct tm {
+    int tm_sec;
+    int tm_min;
+    int tm_hour;
+    int tm_mday;
+    int tm_mon;   // 0-11
+    int tm_year;  // years since 1900
+    int tm_wday;  // 0-6, Sunday = 0
+    int tm_yday;  // 0-365
+    int tm_isdst;
+};
+
 time_t time(time_t* tloc);
 clock_t clock(void);
 int sleep(unsigned int seconds);
 int usleep(unsigned int usec);
+
+struct tm* gmtime(const time_t* t);
+struct tm* localtime(const time_t* t);
+time_t mktime(struct tm* tm);

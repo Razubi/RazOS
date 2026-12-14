@@ -121,7 +121,8 @@ def install_stage2(target: str, stage2: str, offset=0, limit=None):
 def image_files(kernel, files, env, programs=()):
     """
     What goes into the file system: the kernel in /boot, user programs in /bin,
-    and everything under image/root.
+    everything under image/root, and extra installed files (e.g. the TCC
+    runtime) given as "<path in image>=<host path>" pairs.
     Returns (path in the image, source path or None for a directory) pairs, parents first.
     """
     entries = [('boot', None), ('boot/' + os.path.basename(kernel), kernel)]
@@ -136,6 +137,21 @@ def image_files(kernel, files, env, programs=()):
         file_src = file.srcnode().path
         file_rel = os.path.relpath(file_src, src_root)
         entries.append((file_rel, None if os.path.isdir(file_src) else file_src))
+
+    # Extra installed files, with their parent directories created first.
+    extra_dirs = set()
+    for spec in env.get('EXTRA_IMAGE_FILES', '').split():
+        img_path, src_path = spec.split('=', 1)
+        chain = []
+        parent = os.path.dirname(img_path)
+        while parent:
+            chain.append(parent)
+            parent = os.path.dirname(parent)
+        for d in reversed(chain):
+            if d not in extra_dirs:
+                extra_dirs.add(d)
+                entries.append((d, None))
+        entries.append((img_path, src_path))
     return entries
 
 
@@ -457,7 +473,12 @@ def build_image(target, source, env):
 # Setup image target
 root = env.Dir('root')
 root_content = GlobRecursive(env, '*', root)
-inputs = [mbr, stage1, stage2, kernel] + root_content
+
+# Extra files installed into the image by other subsystems (e.g. the TCC
+# runtime headers and libraries), as "<image path>=<host path>" pairs.
+extra_nodes = [env.File(spec.split('=', 1)[1])
+               for spec in env.get('EXTRA_IMAGE_FILES', '').split() if '=' in spec]
+inputs = [mbr, stage1, stage2, kernel] + root_content + extra_nodes
 
 output_fmt = 'img'
 # if env['imageType'] == 'qcow3':
@@ -471,9 +492,11 @@ program_nodes = [env.File(p) for p in program_paths]
 
 image = env.Command(output, inputs + program_nodes,
                     action=Action(build_image, 'Creating disk image...',
-                                  varlist=['imageType', 'imageFS', 'imageSize', 'mountMethod']),
+                                  varlist=['imageType', 'imageFS', 'imageSize', 'mountMethod',
+                                           'EXTRA_IMAGE_FILES']),
                     BASEDIR=root.srcnode().path,
                     USER_PROGRAMS=' '.join(program_paths),
+                    EXTRA_IMAGE_FILES=env.get('EXTRA_IMAGE_FILES', ''),
                     ROOT_FILE_COUNT=str(len(root_content)))
 env.Depends(image, inputs + program_nodes)
 

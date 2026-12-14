@@ -38,11 +38,25 @@ static int g_ModeSet = 0;     // graphics mode programmed
 static int g_FbW = 1024;      // active mode width (FB_MODE_* selects)
 static int g_FbH = 768;       // active mode height
 static int g_FbOwnerIdx = -1; // scheduler task index owning pointer events
+static uint32_t g_MappedCr3 = 0; // CR3 whose PD already has the LFB mapped
 
 void fb_set_owner(int taskIdx) { g_FbOwnerIdx = taskIdx; }
 int fb_owner(void) { return g_FbOwnerIdx; }
 static uint32_t g_LfbPhys = 0;
 static volatile uint32_t* g_Fb = NULL; // identity-mapped view of g_LfbPhys
+
+// 8x16 VGA font copied out of plane 2 while the text mode is still active.
+// Layout matches VGA text memory: glyph c row r at g_Font[c * 32 + r].
+static uint8_t g_Font[256 * 32];
+static int g_FontLoaded = 0;
+
+// Standard VGA 16-color palette as 0x00RRGGBB.
+static const uint32_t kPalette[16] = {
+    0x000000, 0x0000AA, 0x00AA00, 0x00AAAA,
+    0xAA0000, 0xAA00AA, 0xAA5500, 0xAAAAAA,
+    0x555555, 0x5555FF, 0x55FF55, 0x55FFFF,
+    0xFF5555, 0xFF55FF, 0xFFFF55, 0xFFFFFF,
+};
 
 static void fb_outl(uint16_t port, uint32_t value)
 {
@@ -187,6 +201,62 @@ static int fb_map_lfb_range_to(uint32_t pageDirectoryPhys, int useCurrentDir)
     return paging_map_range_to(pageDirectoryPhys, virtStart, virtStart, size, flags);
 }
 
+// New tasks' page directories clone only the first 8 master PDEs, so a
+// task spawned after fb_enable (e.g. fbtest spawned by the shell) has no
+// LFB mapping and faults on blit. Ensure the current directory (CR3) is
+// mapped, once per directory (cached by CR3 value; mapping is idempotent).
+static void fb_ensure_current_mapped(void)
+{
+    uint32_t cr3;
+    __asm__ volatile("mov %%cr3, %0" : "=r"(cr3));
+    if (cr3 == g_MappedCr3 && g_MappedCr3 != 0)
+        return;
+    if (fb_map_lfb_range_to(0, 1) == 0)
+        g_MappedCr3 = cr3;
+}
+
+// Invalidate the text-presentation shadow (defined with the renderer below):
+// after a mode change the framebuffer content is stale, so the next present
+// must repaint every cell.
+static void fb_text_shadow_invalidate(void);
+
+// Copy the 8x16 character generator out of VGA plane 2. Must run while the
+// adapter is still in text mode (the font lives in the text-mode plane); the
+// registers touched here are restored afterwards so text output is unaffected.
+static void fb_load_vga_font(void)
+{
+    if (g_FontLoaded)
+        return;
+
+    // Sequencer: memory mode (chain4 off, odd/even off), then map plane 2.
+    i686_outb(0x3C4, 0x04);
+    i686_outb(0x3C5, 0x06);
+    i686_outb(0x3C4, 0x02);
+    i686_outb(0x3C5, 0x04);
+    // Graphics controller: read map select = plane 2, read mode 0, A0000 mapping.
+    i686_outb(0x3CE, 0x04);
+    i686_outb(0x3CF, 0x02);
+    i686_outb(0x3CE, 0x05);
+    i686_outb(0x3CF, 0x00);
+    i686_outb(0x3CE, 0x06);
+    i686_outb(0x3CF, 0x00);
+
+    for (int i = 0; i < (int)sizeof(g_Font); i++)
+        g_Font[i] = ((volatile uint8_t*)0xA0000)[i];
+
+    // Restore text-mode defaults (odd/even, all planes, map at B8000).
+    i686_outb(0x3C4, 0x04);
+    i686_outb(0x3C5, 0x03);
+    i686_outb(0x3C4, 0x02);
+    i686_outb(0x3C5, 0x0F);
+    i686_outb(0x3CE, 0x04);
+    i686_outb(0x3CF, 0x00);
+    i686_outb(0x3CE, 0x06);
+    i686_outb(0x3CF, 0x0E);
+
+    g_FontLoaded = 1;
+}
+
 int fb_enable(int mode)
 {
     // mode -1: tear down graphics mode and restore the text console.
@@ -197,6 +267,8 @@ int fb_enable(int mode)
             dispi_write(VBE_DISPI_INDEX_ENABLE, 0);
             g_ModeSet = 0;
             g_FbOwnerIdx = -1;
+            g_MappedCr3 = 0;
+            fb_text_shadow_invalidate();
             VGA_clrscr();
         }
         return 0;
@@ -235,6 +307,9 @@ int fb_enable(int mode)
     }
     g_Fb = (volatile uint32_t*)(uintptr_t)g_LfbPhys;
 
+    // Grab the text-mode font before the DISPI mode switch hides it.
+    fb_load_vga_font();
+
     dispi_write(VBE_DISPI_INDEX_XRES, g_FbW);
     dispi_write(VBE_DISPI_INDEX_YRES, g_FbH);
     dispi_write(VBE_DISPI_INDEX_BPP, FB_BPP);
@@ -252,6 +327,7 @@ int fb_enable(int mode)
     }
 
     g_ModeSet = 1;
+    fb_text_shadow_invalidate();
     log_info(MODULE, "Framebuffer mode %dx%dx%d enabled at phys=0x%x",
              g_FbW, g_FbH, FB_BPP, g_LfbPhys);
     return 0;
@@ -306,6 +382,7 @@ int fb_blit(int x, int y, int w, int h, const uint32_t* pixels)
 {
     if (!g_ModeSet || g_Fb == NULL || pixels == NULL || w <= 0 || h <= 0)
         return -1;
+    fb_ensure_current_mapped();
 
     // Clip against the screen, advancing into the source when x/y < 0.
     int srcX = 0;
@@ -328,5 +405,101 @@ int fb_blit(int x, int y, int w, int h, const uint32_t* pixels)
         for (int col = 0; col < copyW; col++)
             dst[col] = src[col];
     }
+    return 0;
+}
+
+// Render a cols x rows grid of VGA text cells into the framebuffer using the
+// saved 8x16 font, each cell scaled by `scale` pixels per font pixel. The
+// cursor cell (when visible) is drawn with foreground/background swapped.
+//
+// A shadow copy of the last presented grid makes repeat frames cheap: only
+// cells whose effective content changed are redrawn (a full 1280x720 repaint
+// is ~920k pixel writes, far too slow to do on every frame under emulation).
+static unsigned short g_TextShadow[2048];
+static int g_TextShadowValid = 0;
+static int g_TextShadowCols = 0;
+static int g_TextShadowRows = 0;
+static int g_TextShadowScale = 0;
+
+static void fb_text_shadow_invalidate(void)
+{
+    g_TextShadowValid = 0;
+}
+
+static void fb_draw_cell(int r, int c, unsigned short cell, int scale)
+{
+    unsigned char ch = (unsigned char)(cell & 0xFF);
+    unsigned char attr = (unsigned char)(cell >> 8);
+    uint32_t fg = kPalette[attr & 0x0F];
+    uint32_t bg = kPalette[(attr >> 4) & 0x0F];
+    int x0 = c * 8 * scale;
+
+    for (int gy = 0; gy < 16; gy++)
+    {
+        uint8_t bits = g_Font[ch * 32 + gy];
+        for (int sy = 0; sy < scale; sy++)
+        {
+            int py = (r * 16 + gy) * scale + sy;
+            if (py >= g_FbH)
+                continue;
+            volatile uint32_t* line = &g_Fb[py * g_FbW];
+            for (int gx = 0; gx < 8; gx++)
+            {
+                uint32_t color = (bits & (0x80 >> gx)) ? fg : bg;
+                int px = x0 + gx * scale;
+                for (int sx = 0; sx < scale; sx++)
+                {
+                    if (px + sx < g_FbW)
+                        line[px + sx] = color;
+                }
+            }
+        }
+    }
+}
+
+int fb_present_text(const unsigned short* cells, int cols, int rows, int scale,
+                    int cursor_x, int cursor_y, int cursor_visible)
+{
+    if (!g_ModeSet || g_Fb == NULL || cells == NULL)
+        return -1;
+    if (cols <= 0 || rows <= 0 || !g_FontLoaded)
+        return -1;
+    fb_ensure_current_mapped();
+    if (scale < 1)
+        scale = 1;
+    if (scale > 8)
+        scale = 8;
+
+    int total = cols * rows;
+    if (total > (int)(sizeof(g_TextShadow) / sizeof(g_TextShadow[0])))
+        return -1;
+
+    int full = !g_TextShadowValid || g_TextShadowCols != cols ||
+               g_TextShadowRows != rows || g_TextShadowScale != scale;
+
+    for (int r = 0; r < rows; r++)
+    {
+        for (int c = 0; c < cols; c++)
+        {
+            unsigned short cell = cells[r * cols + c];
+            if (cursor_visible && c == cursor_x && r == cursor_y)
+            {
+                unsigned char attr = (unsigned char)(cell >> 8);
+                unsigned char swapped = (unsigned char)(((attr & 0x0F) << 4) | ((attr >> 4) & 0x0F));
+                cell = (unsigned short)((cell & 0xFF) | ((unsigned short)swapped << 8));
+            }
+            int idx = r * cols + c;
+            if (full || g_TextShadow[idx] != cell)
+            {
+                g_TextShadow[idx] = cell;
+                fb_draw_cell(r, c, cell, scale);
+            }
+        }
+    }
+
+    g_TextShadowValid = 1;
+    g_TextShadowCols = cols;
+    g_TextShadowRows = rows;
+    g_TextShadowScale = scale;
     return 0;
 }

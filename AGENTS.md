@@ -34,10 +34,10 @@ Guidance for agents working in this repo. Verified against the current tree; whe
 
 ## Testing / verification
 
-- No unit tests. Main check: `./scripts/smoke_test.sh [image]` (default `build/i686_debug/image.img`). Boots QEMU headless (`-snapshot`, monitor on an ephemeral localhost port), drives the shell (hosted in the GUI terminal) via the monitor, and checks the `RazOS GUI` title + `RazOS shell` banner, shell builtins (help/mem/ps/uname/ls/cat, unknown command), filesystem commands (mkdir/touch/ls/rm/cd/pwd), and `run /bin/date.elf`. The kernel prints `RazOS v0.1` before the GUI clears the screen. Needs qemu-system-i386 + python3.
+- No unit tests. Main check: `./scripts/smoke_test.sh [image]` (default `build/i686_debug/image.img`). Boots QEMU headless (`-snapshot`, monitor on an ephemeral localhost port), drives the shell (hosted in the GUI terminal) via the monitor, and checks the `RazOS Terminal` title + `RazOS shell` banner, shell builtins (help/mem/ps/uname/ls/cat, unknown command), filesystem commands (mkdir/touch/ls/rm/cd/pwd), and `run /bin/date.elf`. The kernel prints `RazOS v0.1` before the GUI clears the screen. Needs qemu-system-i386 + python3.
 - `./scripts/run_vga_test.sh` checks the image has the MBR 0x55AA signature.
 - QEMU monitor helpers in `scripts/` for interactive dumping: `qmon_raw.py`, `vga_cmd.py`, `vga_dump.py`, `qtest.sh`, `qtrace.sh`, `key_test.sh`.
-- Known limitations: ELF loads from disk are slow under emulation (interrupts are enabled during the load so keys buffer instead of dropping); the GUI is a text-mode window, not a framebuffer.
+- Known limitations: ELF loads from disk are slow under emulation (interrupts are enabled during the load so keys buffer instead of dropping); the GUI is an 80x22 text-cell model presented into the 1280x720 VBE framebuffer (SYS_FB_TEXT renders cells with the VGA font at 2x scale) with the VGA text console kept in sync for debugging.
 
 ## Gotchas
 
@@ -52,4 +52,4 @@ Guidance for agents working in this repo. Verified against the current tree; whe
 
 ## Docs
 
-- `README.md`, `docs/README.md`, `docs/architecture.md`, `docs/build-and-run.md`, `docs/api/syscalls.md`, `docs/userland.md`.
+- `README.md`, `docs/README.md`, `docs/architecture.md`, `docs/build-and-run.md`, `docs/api/syscalls.md`, `docs/userland.md`, `src/userland/tcc/README.md`.
