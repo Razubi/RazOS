@@ -1,10 +1,52 @@
 #include "ata.h"
 #include <arch/i686/io.h>
+#include <arch/i686/irq.h>
+#include <arch/i686/i8259.h>
 #include <debug.h>
 #include <memory.h>
 #include <stdint.h>
 
 #define MODULE "ATA"
+
+// Primary ATA channel interrupt line (slave PIC).
+#define ATA_IRQ_PRIMARY 14
+
+// Wait budgets: with the IRQ live each step sleeps until an interrupt (ATA
+// completion or a timer tick), so a sleep budget bounds the wait in timer
+// ticks; otherwise the classic spin budget applies.
+#define ATA_SPIN_BUDGET  100000
+#define ATA_SLEEP_BUDGET 1000   // ~10 s at the 100 Hz timer
+
+// Set once IRQ14 is registered and unmasked. Until then (early boot), waits
+// fall back to pure port polling.
+static volatile int g_AtaIrqReady = 0;
+static volatile uint32_t g_AtaIrqCount = 0;
+
+static void ata_irq_handler(Registers* regs)
+{
+    (void)regs;
+    // Reading the status port acknowledges the drive's interrupt condition;
+    // the generic IRQ dispatcher sends the PIC EOI afterwards.
+    (void)i686_inb(ATA_STATUS);
+    g_AtaIrqCount++;
+}
+
+// One wait step: when the ATA IRQ is live and interrupts are enabled, sleep
+// (sti; hlt) until the next interrupt instead of spinning on the port; the
+// timer IRQ also wakes us, so callers re-check the status port each
+// iteration. Returns 1 if it slept, 0 if it spun (I/O delay).
+static int ata_wait_step(void)
+{
+    uint32_t flags;
+    __asm__ volatile("pushf; pop %0" : "=r"(flags));
+    if (g_AtaIrqReady && (flags & 0x200))
+    {
+        __asm__ volatile("sti; hlt");
+        return 1;
+    }
+    i686_iowait();
+    return 0;
+}
 
 // Wait until the drive is not busy (BSY clear) and ready (DRDY set).
 static bool ata_wait_ready(void)
@@ -24,14 +66,18 @@ static bool ata_wait_ready(void)
 // Wait until the drive has data ready (DRQ set) and is not busy.
 static bool ata_wait_data(void)
 {
-    for (int i = 0; i < 100000; i++)
+    int spins = 0, sleeps = 0;
+    while (spins < ATA_SPIN_BUDGET && sleeps < ATA_SLEEP_BUDGET)
     {
         uint8_t status = i686_inb(ATA_STATUS);
         if (status & (ATA_SR_ERR | ATA_SR_DF))
             return false;
         if ((status & ATA_SR_BSY) == 0 && (status & ATA_SR_DRQ) != 0)
             return true;
-        i686_iowait();
+        if (ata_wait_step())
+            sleeps++;
+        else
+            spins++;
     }
     return false;
 }
@@ -55,6 +101,13 @@ bool ata_read_sectors_raw(uint32_t lba, uint8_t sectorCount, void* dataOut);
 bool ata_initialize(uint8_t bootDrive)
 {
     g_BootDrive = bootDrive;
+
+    // Hook the primary-channel completion interrupt. The handler only
+    // acknowledges the drive and counts completions; waits still poll the
+    // status port, but sleep (hlt) between polls instead of spinning.
+    i686_IRQ_RegisterHandler(ATA_IRQ_PRIMARY, ata_irq_handler);
+    i8259_GetDriver()->Unmask(ATA_IRQ_PRIMARY);
+    g_AtaIrqReady = 1;
 
     // Read the MBR (sector 0) to find the active FAT partition.
     uint8_t mbr[ATA_SECTOR_SIZE];
@@ -143,16 +196,20 @@ bool ata_read_sectors_raw(uint32_t lba, uint8_t sectorCount, void* dataOut)
     i686_outb(ATA_COMMAND, ATA_CMD_READ_SECTORS);
 
     uint16_t* buf = (uint16_t*)dataOut;
-    uint32_t words = sectorCount * (ATA_SECTOR_SIZE / 2);
 
-    for (uint32_t i = 0; i < words; i++)
+    // Wait for DRQ once per sector, then stream the whole sector from the
+    // data port. The drive buffers a sector at a time, so a per-word status
+    // poll only adds overhead (this was the main cost of ELF loads).
+    for (uint32_t s = 0; s < sectorCount; s++)
     {
         if (!ata_wait_data())
         {
-            log_err(MODULE, "Timeout waiting for data at word %u", i);
+            log_err(MODULE, "Timeout waiting for data (sector %u)", s);
             return false;
         }
-        buf[i] = i686_inw(ATA_DATA_PORT);
+        uint16_t* out = buf + s * (ATA_SECTOR_SIZE / 2);
+        for (uint32_t w = 0; w < ATA_SECTOR_SIZE / 2; w++)
+            out[w] = i686_inw(ATA_DATA_PORT);
     }
 
     return true;
@@ -186,20 +243,23 @@ bool ata_write_sectors_raw(uint32_t lba, uint8_t sectorCount, const void* dataIn
     i686_outb(ATA_COMMAND, ATA_CMD_WRITE_SECTORS);
 
     const uint16_t* buf = (const uint16_t*)dataIn;
-    uint32_t words = sectorCount * (ATA_SECTOR_SIZE / 2);
 
-    for (uint32_t i = 0; i < words; i++)
+    // Same as reads: one DRQ wait per sector, then push all 256 words.
+    for (uint32_t s = 0; s < sectorCount; s++)
     {
         if (!ata_wait_data())
         {
-            log_err(MODULE, "Timeout waiting to write word %u", i);
+            log_err(MODULE, "Timeout writing sector %u", s);
             return false;
         }
-        i686_outw(ATA_DATA_PORT, buf[i]);
+        const uint16_t* in = buf + s * (ATA_SECTOR_SIZE / 2);
+        for (uint32_t w = 0; w < ATA_SECTOR_SIZE / 2; w++)
+            i686_outw(ATA_DATA_PORT, in[w]);
     }
 
     // Poll until not busy so callers can immediately read back.
-    for (int i = 0; i < 100000; i++)
+    int spins = 0, sleeps = 0;
+    while (spins < ATA_SPIN_BUDGET && sleeps < ATA_SLEEP_BUDGET)
     {
         uint8_t status = i686_inb(ATA_STATUS);
         if (status & (ATA_SR_ERR | ATA_SR_DF))
@@ -209,7 +269,10 @@ bool ata_write_sectors_raw(uint32_t lba, uint8_t sectorCount, const void* dataIn
         }
         if ((status & ATA_SR_BSY) == 0)
             return true;
-        i686_iowait();
+        if (ata_wait_step())
+            sleeps++;
+        else
+            spins++;
     }
     log_err(MODULE, "Timeout waiting for write completion");
     return false;
@@ -225,14 +288,18 @@ bool ata_flush(void)
     if (!ata_wait_ready())
         return false;
     i686_outb(ATA_COMMAND, ATA_CMD_FLUSH_CACHE);
-    for (int i = 0; i < 100000; i++)
+    int spins = 0, sleeps = 0;
+    while (spins < ATA_SPIN_BUDGET && sleeps < ATA_SLEEP_BUDGET)
     {
         uint8_t status = i686_inb(ATA_STATUS);
         if (status & (ATA_SR_ERR | ATA_SR_DF))
             return false;
         if ((status & ATA_SR_BSY) == 0)
             return true;
-        i686_iowait();
+        if (ata_wait_step())
+            sleeps++;
+        else
+            spins++;
     }
     return false;
 }
