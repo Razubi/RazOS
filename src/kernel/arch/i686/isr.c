@@ -46,7 +46,10 @@ static int user_range_ok(const void* ptr, uint32_t len)
     uint32_t end = start + len;
     if (end < start) return 0; // overflow
     if (end > USER_ADDR_LIMIT) return 0;
-    return 1;
+    // Range is plausible: also require the pages to be mapped user-accessible
+    // in the current address space, so callers that hand the pointer to code
+    // without a fault-recovery hook cannot fault the kernel.
+    return paging_is_user_range_mapped(start, len);
 }
 
 static int user_cstr_ok(const char* s, uint32_t maxLen)

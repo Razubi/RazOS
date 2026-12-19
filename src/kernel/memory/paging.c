@@ -239,6 +239,35 @@ void paging_unmap_range_to(uint32_t pageDirectoryPhys, uint32_t virt, uint32_t s
     }
 }
 
+int paging_is_user_range_mapped(uint32_t addr, uint32_t len)
+{
+    if (len == 0)
+        return 1;
+    uint32_t end = addr + len;
+    if (end < addr)
+        return 0;
+
+    uint32_t cr3;
+    __asm__ volatile("mov %%cr3, %0" : "=r"(cr3));
+    uint32_t* dir = (uint32_t*)(cr3 & PAGE_MASK);
+
+    uint32_t va = addr & PAGE_MASK;
+    while (va < end)
+    {
+        uint32_t pde = dir[va >> 22];
+        if (!(pde & PAGE_PRESENT) || !(pde & PAGE_USER))
+            return 0;
+        uint32_t* table = (uint32_t*)(pde & PAGE_MASK);
+        uint32_t pte = table[(va >> 12) & 0x3FF];
+        if (!(pte & PAGE_PRESENT) || !(pte & PAGE_USER))
+            return 0;
+        if (va > 0xFFFFF000u)
+            break;
+        va += PAGE_SIZE;
+    }
+    return 1;
+}
+
 void paging_initialize()
 {
     for (int i = 0; i < PAGE_DIRECTORY_ENTRIES; i++)

@@ -61,3 +61,9 @@ void paging_destroy_address_space(uint32_t pageDirectoryPhys);
 // user-range address. Single-core only.
 extern volatile uint32_t g_user_copy_recovery_eip;
 extern volatile uint32_t g_user_copy_fault_addr;
+
+// Returns 1 when every page covering [addr, addr+len) is present and
+// user-accessible (PAGE_USER) in the current address space, else 0.
+// Used to validate user pointers before handing them to kernel code that
+// has no fault-recovery hook.
+int paging_is_user_range_mapped(uint32_t addr, uint32_t len);

@@ -69,7 +69,7 @@ program_linkflags = {
 
 program_names = ['gui', 'shell', 'hello', 'mico', 'ls', 'cat', 'echo',
                  'cp', 'head', 'tail', 'grep', 'hexdump', 'date', 'sleep',
-                 'fbtest', 'ptytest', 'arakio', 'doom']
+                 'fbtest', 'ptytest', 'arakio', 'doom', 'badptr']
 program_nodes = []
 
 flat_binaries = []

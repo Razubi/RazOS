@@ -274,6 +274,10 @@ if boot_ok:
         lines = wait_for(ok, 15, 'run /bin/date.elf output')
         save_vga(lines)
 
+    test('user pointer validation survives bad pointers',
+         lambda: run_command('run /bin/badptr.elf', 'BADPTR PASS', timeout=20,
+                             label='bad pointer test'))
+
     test('run /bin/date.elf spawns and produces output', run_program)
 
     # Shell language features (operators now mapped in KEYMAP above).
