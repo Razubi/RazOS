@@ -35,9 +35,15 @@ static int      g_RShift = 0;
 static int      g_Ctrl = 0;
 static int      g_Alt = 0;
 
-// Extended sentinels for GUI-level shortcuts (see keyboard.h).
+// Extended sentinels for GUI-level shortcuts (see keyboard.h):
+// 0x90 Alt+Tab, 0x91 Alt+Shift+Tab, 0x92 Alt+F4, 0x93 F10,
+// 0x94 Ctrl+Shift+C (copy), 0x95 Ctrl+Shift+V (paste).
 #define KEYCODE_ALT_TAB   0x90 // Alt+Tab: next app
 #define KEYCODE_ALT_STAB  0x91 // Alt+Shift+Tab: previous app
+#define KEYCODE_ALT_F4    0x92 // Alt+F4: close focused window
+#define KEYCODE_F10       0x93 // F10: focus/activate the app menubar
+#define KEYCODE_COPY      0x94 // Ctrl+Shift+C: copy GUI selection
+#define KEYCODE_PASTE     0x95 // Ctrl+Shift+V: paste GUI clipboard
 
 // Console termios state (defaults: raw byte delivery, no echo, no ISIG).
 #define KB_ICANON 0x01
@@ -236,6 +242,18 @@ void keyboard_irq_handler(Registers* regs)
             keyboard_enqueue((g_LShift || g_RShift) ? KEYCODE_ALT_STAB : KEYCODE_ALT_TAB);
             continue;
         }
+        // Alt+F4: close the focused GUI window.
+        if (g_Alt && scancode == 0x3E)
+        {
+            keyboard_enqueue(KEYCODE_ALT_F4);
+            continue;
+        }
+        // F10: activate the GUI menubar (release is filtered below).
+        if (scancode == 0x44)
+        {
+            keyboard_enqueue(KEYCODE_F10);
+            continue;
+        }
 
         // Escape key (make 0x01).
         if (scancode == 0x01) { keyboard_enqueue(0x1B); continue; }
@@ -245,6 +263,13 @@ void keyboard_irq_handler(Registers* regs)
             continue;
 
         uint8_t ascii = (scancode < 128) ? g_ScanToAscii[scancode] : 0;
+        // Ctrl+Shift+C / Ctrl+Shift+V: GUI copy/paste sentinels (intercepted
+        // before Ctrl+C can become SIGINT or Ctrl+V a control byte).
+        if (g_Ctrl && (g_LShift || g_RShift))
+        {
+            if (ascii == 'c') { keyboard_enqueue(KEYCODE_COPY); continue; }
+            if (ascii == 'v') { keyboard_enqueue(KEYCODE_PASTE); continue; }
+        }
         if (g_Ctrl && ascii >= 'a' && ascii <= 'z')
         {
             if (ascii == 'c' && (g_TermiosFlags & KB_ISIG))

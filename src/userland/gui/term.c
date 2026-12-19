@@ -13,8 +13,43 @@ static void term_put_cell(Term* t, int row, int col, char c, unsigned char attr)
     t->cells[row][col].attr = attr;
 }
 
+static void term_clear_row(Term* t, int row)
+{
+    if (row < 0 || row >= TERM_MAX_LINES)
+        return;
+    for (int c = 0; c < TERM_W; c++)
+        term_put_cell(t, row, c, ' ', TERM_DEFAULT_ATTR);
+}
+
 static void term_new_line(Term* t)
 {
+    // Inside a DECSTBM partial scroll region, line feeds advance inside the
+    // margins and scroll only the region at the bottom margin.
+    if (t->scrollTop >= 0 && t->scrollBot > t->scrollTop &&
+        t->curRow >= t->scrollTop && t->curRow <= t->scrollBot)
+    {
+        if (t->curRow < t->scrollBot)
+        {
+            t->curRow++;
+            if (t->curRow >= t->lines)
+            {
+                if (t->curRow < TERM_MAX_LINES)
+                {
+                    term_clear_row(t, t->curRow);
+                    t->lines = t->curRow + 1;
+                }
+                else
+                    t->curRow = TERM_MAX_LINES - 1;
+            }
+            return;
+        }
+        // At the bottom margin: scroll rows [top..bot] up by one.
+        memmove(&t->cells[t->scrollTop][0], &t->cells[t->scrollTop + 1][0],
+                (size_t)(t->scrollBot - t->scrollTop) * TERM_W * sizeof(TermCell));
+        term_clear_row(t, t->scrollBot);
+        return;
+    }
+
     if (t->lines >= TERM_MAX_LINES)
     {
         // Drop the oldest line.
@@ -23,14 +58,26 @@ static void term_new_line(Term* t)
         t->lines = TERM_MAX_LINES - 1;
         if (t->curRow > 0)
             t->curRow--;
+        if (t->scrollTop >= 0)
+        {
+            if (t->scrollTop > 0)
+            {
+                t->scrollTop--;
+                t->scrollBot--;
+            }
+            else
+            {
+                t->scrollTop = -1;
+                t->scrollBot = -1;
+            }
+        }
     }
     if (t->curRow + 1 >= t->lines)
         t->lines = t->curRow + 2;
     t->curRow++;
     if (t->curRow >= TERM_MAX_LINES)
         t->curRow = TERM_MAX_LINES - 1;
-    for (int i = 0; i < TERM_W; i++)
-        term_put_cell(t, t->curRow, i, ' ', TERM_DEFAULT_ATTR);
+    term_clear_row(t, t->curRow);
 }
 
 void term_clear(Term* t)
@@ -52,6 +99,14 @@ void term_clear(Term* t)
     t->savedRow = 0;
     t->savedCol = 0;
     t->savedValid = 0;
+    t->scrollTop = -1;
+    t->scrollBot = -1;
+}
+
+void term_set_rows(Term* t, int rows)
+{
+    if (rows > 0 && rows <= TERM_MAX_LINES)
+        t->viewRows = rows;
 }
 
 static void term_putc(Term* t, char c)
@@ -112,6 +167,8 @@ static void term_sgr(Term* t)
         }
         else if (p == 1)
             t->curAttr |= 0x08;
+        else if (p == 22)
+            t->curAttr &= (unsigned char)~0x08;
         else if (p == 7)
         {
             // Reverse video: swap foreground/background once.
@@ -147,15 +204,67 @@ static void term_sgr(Term* t)
 
 static void term_erase_row(Term* t, int row, int from, int to)
 {
+    if (row < 0 || row >= TERM_MAX_LINES)
+        return;
     if (from < 0) from = 0;
     if (to >= TERM_W) to = TERM_W - 1;
     for (int c = from; c <= to; c++)
         term_put_cell(t, row, c, ' ', t->curAttr);
 }
 
+static void term_scroll_rows_up(Term* t, int top, int bot, int n)
+{
+    if (top < 0) top = 0;
+    if (bot >= TERM_MAX_LINES) bot = TERM_MAX_LINES - 1;
+    if (bot <= top || n <= 0)
+        return;
+    int span = bot - top + 1;
+    if (n > span) n = span;
+    if (n < span)
+        memmove(&t->cells[top][0], &t->cells[top + n][0],
+                (size_t)(span - n) * TERM_W * sizeof(TermCell));
+    for (int r = bot - n + 1; r <= bot; r++)
+        term_clear_row(t, r);
+}
+
+static void term_scroll_rows_down(Term* t, int top, int bot, int n)
+{
+    if (top < 0) top = 0;
+    if (bot >= TERM_MAX_LINES) bot = TERM_MAX_LINES - 1;
+    if (bot <= top || n <= 0)
+        return;
+    int span = bot - top + 1;
+    if (n > span) n = span;
+    if (n < span)
+        memmove(&t->cells[top + n][0], &t->cells[top][0],
+                (size_t)(span - n) * TERM_W * sizeof(TermCell));
+    for (int r = top; r < top + n; r++)
+        term_clear_row(t, r);
+}
+
+// Region for scroll/insert/delete operations: the DECSTBM margins when set,
+// otherwise the last viewport's worth of lines.
+static void term_scroll_region(Term* t, int* top, int* bot)
+{
+    if (t->scrollTop >= 0 && t->scrollBot > t->scrollTop)
+    {
+        *top = t->scrollTop;
+        *bot = t->scrollBot;
+        return;
+    }
+    int rows = t->viewRows > 0 ? t->viewRows : TERM_VIEW;
+    int b = t->lines - 1;
+    int a = b - rows + 1;
+    if (a < 0) a = 0;
+    if (b >= TERM_MAX_LINES) b = TERM_MAX_LINES - 1;
+    *top = a;
+    *bot = b;
+}
+
 static void term_csi_final(Term* t, char fin)
 {
     int p0 = t->csiCount > 0 ? t->csiParams[0] : -1;
+    int p1 = t->csiCount > 1 ? t->csiParams[1] : -1;
 
     switch (fin)
     {
@@ -192,6 +301,79 @@ static void term_csi_final(Term* t, char fin)
             t->curCol -= p0 > 0 ? p0 : 1;
             if (t->curCol < 0) t->curCol = 0;
             break;
+        case 'G':
+            t->curCol = p0 > 0 ? p0 - 1 : 0;
+            if (t->curCol >= TERM_W) t->curCol = TERM_W - 1;
+            if (t->curCol < 0) t->curCol = 0;
+            break;
+        case 'd':
+            t->curRow = p0 > 0 ? p0 - 1 : 0;
+            if (t->curRow >= t->lines) t->curRow = t->lines - 1;
+            if (t->curRow < 0) t->curRow = 0;
+            break;
+        case 'r': {
+            // DECSTBM: set top/bottom scroll margins (1-based, inclusive).
+            int rows = t->viewRows > 0 ? t->viewRows : TERM_VIEW;
+            int top = p0 > 0 ? p0 : 1;
+            int bot = p1 > 0 ? p1 : rows;
+            t->curRow = 0;
+            t->curCol = 0;
+            if (top < 1) top = 1;
+            if (bot > TERM_MAX_LINES) bot = TERM_MAX_LINES;
+            if (bot > rows) bot = rows;
+            // Full-viewport margins behave like the normal scrollback model.
+            if (top == 1 && bot >= rows)
+            {
+                t->scrollTop = -1;
+                t->scrollBot = -1;
+                break;
+            }
+            if (top >= bot)
+            {
+                t->scrollTop = -1;
+                t->scrollBot = -1;
+                break;
+            }
+            t->scrollTop = top - 1;
+            t->scrollBot = bot - 1;
+            if (t->lines < bot)
+            {
+                for (int r = t->lines; r < bot; r++)
+                    term_clear_row(t, r);
+                t->lines = bot;
+            }
+            break;
+        }
+        case 'S': {
+            // SU: scroll up n lines in the scroll region.
+            int top, bot;
+            term_scroll_region(t, &top, &bot);
+            term_scroll_rows_up(t, top, bot, p0 > 0 ? p0 : 1);
+            break;
+        }
+        case 'T': {
+            // SD: scroll down n lines in the scroll region.
+            int top, bot;
+            term_scroll_region(t, &top, &bot);
+            term_scroll_rows_down(t, top, bot, p0 > 0 ? p0 : 1);
+            break;
+        }
+        case 'L': {
+            // IL: insert n blank lines at the cursor (inside the region).
+            int top = t->scrollTop >= 0 ? t->scrollTop : 0;
+            int bot = t->scrollTop >= 0 ? t->scrollBot : t->lines - 1;
+            if (t->curRow >= top && t->curRow <= bot)
+                term_scroll_rows_down(t, t->curRow, bot, p0 > 0 ? p0 : 1);
+            break;
+        }
+        case 'M': {
+            // DL: delete n lines at the cursor (inside the region).
+            int top = t->scrollTop >= 0 ? t->scrollTop : 0;
+            int bot = t->scrollTop >= 0 ? t->scrollBot : t->lines - 1;
+            if (t->curRow >= top && t->curRow <= bot)
+                term_scroll_rows_up(t, t->curRow, bot, p0 > 0 ? p0 : 1);
+            break;
+        }
         case 'J':
             if (p0 == 2)
             {

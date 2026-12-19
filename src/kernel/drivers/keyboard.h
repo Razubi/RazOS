@@ -22,6 +22,12 @@ size_t keyboard_read(uint8_t* data, size_t size);
 // Number of bytes currently available in the input buffer.
 size_t keyboard_available(void);
 
+// Extended sentinel bytes delivered through the stdin ring for GUI-level
+// shortcuts: 0x90 Alt+Tab, 0x91 Alt+Shift+Tab, 0x92 Alt+F4, 0x93 F10,
+// 0x94 Ctrl+Shift+C (copy), 0x95 Ctrl+Shift+V (paste). Userspace keyboard
+// codes also use 0x81..0x89 (arrows/Home/End/PgUp/PgDn/Delete) and mouse
+// wheel 0x8A/0x8B.
+
 // Drop all buffered keystrokes.
 void keyboard_flush(void);
 

@@ -348,6 +348,7 @@ static void compose_terminal_content(ScreenCell frame[25][80], int app, int ix, 
         frame_fill(frame, iy + y, ix, iw, ' ', TERM_DEFAULT_ATTR);
 
     int rows = ih;
+    term_set_rows(t, rows);
     term_clamp_scroll(t, rows);
     int viewTop = term_view_top(t, rows);
     for (int r = 0; r < rows; r++)
