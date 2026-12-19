@@ -52,6 +52,8 @@
 #define SYS_INPUT_NEXT  42
 #define SYS_GET_TIME    43
 #define SYS_FB_GET_FONT 44
+#define SYS_SHUTDOWN    45
+#define SYS_REBOOT      46
 
 // Framebuffer modes for SYS_FB_ENABLE (arg1). FB_MODE_OFF restores the
 // text console.

@@ -10,6 +10,7 @@
 #include <userland/loader.h>
 #include <memory/heap.h>
 #include <drivers/ata.h>
+#include <drivers/acpi.h>
 #include <drivers/pcspeaker.h>
 #include <fs/fat.h>
 #include <syscall/syscall.h>
@@ -73,6 +74,10 @@ void start(BootParams* bootParams)
 
     // Physical frame allocator (for user process memory).
     pmm_initialize(bootParams, (uint32_t)&__end);
+
+    // ACPI tables for power management (shutdown/reboot). Best-effort: the
+    // system keeps running when no tables are found.
+    acpi_initialize();
 
     // Initialise the ATA disk driver and FAT filesystem so programs can be
     // loaded from disk at runtime. Non-fatal if the image/drive is not FAT.

@@ -32,6 +32,8 @@ static void cmd_help(int argc, char** argv);
 static void cmd_clear(int argc, char** argv);
 static void cmd_echo(int argc, char** argv);
 static void cmd_exit(int argc, char** argv);
+static void cmd_shutdown(int argc, char** argv);
+static void cmd_reboot(int argc, char** argv);
 static void cmd_ticks(int argc, char** argv);
 static void cmd_pid(int argc, char** argv);
 static void cmd_uname(int argc, char** argv);
@@ -98,6 +100,8 @@ static const Command g_Commands[] = {
     {"unset",  cmd_unset,  "Remove a variable"},
     {"sh",     cmd_sh,     "Run a shell script file"},
     {"exit",   cmd_exit,   "Exit the shell (exit [code])"},
+    {"shutdown", cmd_shutdown, "Power off the machine (ACPI S5)"},
+    {"reboot", cmd_reboot, "Restart the machine"},
 };
 
 static const int g_CommandCount = sizeof(g_Commands) / sizeof(g_Commands[0]);
@@ -632,6 +636,20 @@ static void cmd_exit(int argc, char** argv) {
     // stops the remaining pipelines instead of killing the shell mid-line.
     g_ExitCode = code;
     g_ExitRequested = 1;
+}
+
+static void cmd_shutdown(int argc, char** argv) {
+    (void)argc; (void)argv;
+    puts("Shutting down...");
+    shutdown(); // ACPI S5; returns only if the request failed
+    puts("shutdown: power-off not supported by this machine");
+}
+
+static void cmd_reboot(int argc, char** argv) {
+    (void)argc; (void)argv;
+    puts("Rebooting...");
+    reboot(); // returns only if the reset could not be triggered
+    puts("reboot: reset not supported by this machine");
 }
 
 // --- tokenizer ---

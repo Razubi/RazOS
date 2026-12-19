@@ -453,3 +453,17 @@ int get_time(RtcTime* time)
 {
     return wrap_err(syscall1(SYS_GET_TIME, (int)(uintptr_t)time));
 }
+
+void shutdown(void)
+{
+    (void)syscall1(SYS_SHUTDOWN, 0);
+    for (;;)
+        ;
+}
+
+void reboot(void)
+{
+    (void)syscall1(SYS_REBOOT, 0);
+    for (;;)
+        ;
+}

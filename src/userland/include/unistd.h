@@ -161,3 +161,8 @@ int input_next(InputEvent* out);
 
 // Minimal ioctl (TCGETS/TCSETS on fd 0; see termios.h).
 int ioctl(int fd, unsigned long request, void* arg);
+
+// Power management (SYS_SHUTDOWN / SYS_REBOOT): request ACPI power-off or a
+// machine reset. Each returns only if the request could not be honored.
+void shutdown(void);
+void reboot(void);

@@ -16,6 +16,7 @@
 #include <drivers/input.h>
 #include <drivers/usb.h> // usb_poll_hid() cooperative HID polling hook
 #include <drivers/rtc.h>
+#include <drivers/acpi.h>
 #include <arch/i686/vga_text.h>
 
 uint32_t keyboard_termios_flags(void);
@@ -1071,6 +1072,18 @@ void __attribute__((cdecl)) i686_Syscall_Handler(Registers* regs)
             regs->eax = 0;
             break;
         }
+
+        case SYS_SHUTDOWN:
+            // Power off (ACPI S5, with hardware fallbacks). Never returns.
+            acpi_shutdown();
+            regs->eax = 0;
+            break;
+
+        case SYS_REBOOT:
+            // Reset the machine. Never returns.
+            acpi_reboot();
+            regs->eax = 0;
+            break;
 
         case SYS_INPUT_NEXT:
         {
