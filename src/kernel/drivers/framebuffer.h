@@ -50,3 +50,8 @@ int fb_blit(int x, int y, int w, int h, const uint32_t* pixels);
 // Returns 0 on success, -1 if the mode is not set or no font was captured.
 int fb_present_text(const unsigned short* cells, int cols, int rows, int scale,
                     int cursor_x, int cursor_y, int cursor_visible);
+
+// Copy the captured 8x16 VGA font (256 glyphs, 32 bytes each; glyph c row r at
+// out[c * 32 + r]) into `out` (8192 bytes). Returns 0, or -1 if no font was
+// captured yet (fb_enable() must have succeeded first).
+int fb_get_font(uint8_t* out);

@@ -253,64 +253,8 @@ int gettimeofday(struct timeval* tv, void* tz)
     return 0;
 }
 
-// Civil date from a Unix timestamp (UTC), no timezone handling.
-struct tm* gmtime(const time_t* t)
-{
-    static struct tm result;
-    long long secs = t ? (long long)*t : 0;
-    long long days = secs / 86400;
-    long long rem = secs % 86400;
-    if (rem < 0)
-    {
-        rem += 86400;
-        days--;
-    }
-
-    result.tm_hour = (int)(rem / 3600);
-    result.tm_min = (int)((rem % 3600) / 60);
-    result.tm_sec = (int)(rem % 60);
-    result.tm_isdst = 0;
-
-    // 1970-01-01 was a Thursday (wday 4).
-    result.tm_wday = (int)((days % 7 + 7 + 4) % 7);
-
-    // Howard Hinnant's civil_from_days.
-    long long z = days + 719468;
-    long long era = (z >= 0 ? z : z - 146096) / 146097;
-    unsigned long long doe = (unsigned long long)(z - era * 146097);
-    unsigned long long yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
-    long long y = (long long)yoe + era * 400;
-    unsigned long long doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    unsigned long long mp = (5 * doy + 2) / 153;
-    unsigned long long d = doy - (153 * mp + 2) / 5 + 1;
-    unsigned long long m = mp < 10 ? mp + 3 : mp - 9;
-    y += (m <= 2);
-
-    result.tm_year = (int)(y - 1900);
-    result.tm_mon = (int)(m - 1);
-    result.tm_mday = (int)d;
-    result.tm_yday = 0;
-    return &result;
-}
-
-struct tm* localtime(const time_t* t)
-{
-    return gmtime(t); // UTC only
-}
-
-time_t mktime(struct tm* tm)
-{
-    if (!tm)
-        return (time_t)-1;
-    int y = tm->tm_year + 1900;
-    int m = tm->tm_mon + 1;
-    long long days = (1461LL * (y + 4800 + (m - 14) / 12)) / 4
-                   - (367LL * (m - 2 - (m - 14) / 12 * 12)) / 12
-                   + 1 + (y - 100) / 100 - (y - 100) / 400 + 1;
-    days -= 2440588;
-    long long secs = days * 86400 + tm->tm_hour * 3600 + tm->tm_min * 60 + tm->tm_sec;
-    return (time_t)secs;
-}
+// gmtime/localtime/mktime are provided by libuser (src/userland/libuser/time.c),
+// which is linked into this binary too; defining them here would duplicate symbols.
 
 // ---- strtoll / strtoull -------------------------------------------------------
 

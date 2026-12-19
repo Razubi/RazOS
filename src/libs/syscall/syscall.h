@@ -50,6 +50,8 @@
 // NOTE: spec asked for 41 after FB_BLIT(40), but 41 is already SYS_FB_TEXT;
 // INPUT_NEXT takes the next free number 42 to avoid renumbering the ABI.
 #define SYS_INPUT_NEXT  42
+#define SYS_GET_TIME    43
+#define SYS_FB_GET_FONT 44
 
 // Framebuffer modes for SYS_FB_ENABLE (arg1). FB_MODE_OFF restores the
 // text console.

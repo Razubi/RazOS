@@ -27,3 +27,16 @@ int usleep(unsigned int usec);
 struct tm* gmtime(const time_t* t);
 struct tm* localtime(const time_t* t);
 time_t mktime(struct tm* tm);
+
+// Wall-clock time from the CMOS RTC (SYS_GET_TIME). Fields are already
+// decoded from BCD; year is the full year (e.g. 2026). Returns 0 on success.
+typedef struct {
+    uint8_t second;
+    uint8_t minute;
+    uint8_t hour;
+    uint8_t day;
+    uint8_t month;
+    uint16_t year;
+} RtcTime;
+
+int get_time(RtcTime* time);

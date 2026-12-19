@@ -151,6 +151,10 @@ int fb_enable(int mode);
 int fb_blit(const SyscallFbBlit* blit);
 int fb_text(const SyscallFbText* text);
 
+// Copy the kernel's captured 8x16 VGA font (256 glyphs; glyph c row r at
+// out[c*32 + r]). Requires the framebuffer mode to be enabled. 0 ok, -1 error.
+int fb_get_font(uint8_t* out);
+
 // Unified input event queue (SYS_INPUT_NEXT; InputEvent in syscall.h).
 // Returns 1 and fills *out, 0 if no event pending, -1 on error.
 int input_next(InputEvent* out);

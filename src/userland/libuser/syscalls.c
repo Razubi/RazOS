@@ -1,3 +1,4 @@
+#include <time.h>
 #include <unistd.h>
 #include <syscall.h>
 #include <errno.h>
@@ -154,6 +155,13 @@ int fb_text(const SyscallFbText* text)
     if (!text)
         return -1;
     return wrap_err(syscall1(SYS_FB_TEXT, (int)(uintptr_t)text));
+}
+
+int fb_get_font(uint8_t* out)
+{
+    if (!out)
+        return -1;
+    return wrap_err(syscall1(SYS_FB_GET_FONT, (int)(uintptr_t)out));
 }
 
 int input_next(InputEvent* out)
@@ -439,4 +447,9 @@ void exit(int status)
     // hlt is privileged and would fault at ring 3.
     for (;;)
         ;
+}
+
+int get_time(RtcTime* time)
+{
+    return wrap_err(syscall1(SYS_GET_TIME, (int)(uintptr_t)time));
 }

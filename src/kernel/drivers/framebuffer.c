@@ -516,3 +516,12 @@ int fb_present_text(const unsigned short* cells, int cols, int rows, int scale,
     g_TextShadowScale = scale;
     return 0;
 }
+
+int fb_get_font(uint8_t* out)
+{
+    if (out == NULL || !g_FontLoaded)
+        return -1;
+    for (int i = 0; i < (int)sizeof(g_Font); i++)
+        out[i] = g_Font[i];
+    return 0;
+}

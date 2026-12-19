@@ -15,6 +15,7 @@
 #include <drivers/framebuffer.h>
 #include <drivers/input.h>
 #include <drivers/usb.h> // usb_poll_hid() cooperative HID polling hook
+#include <drivers/rtc.h>
 #include <arch/i686/vga_text.h>
 
 uint32_t keyboard_termios_flags(void);
@@ -767,6 +768,17 @@ void __attribute__((cdecl)) i686_Syscall_Handler(Registers* regs)
             break;
         }
 
+        case SYS_GET_TIME:
+        {
+            RtcTime kt;
+            RtcTime* out = (RtcTime*)(uintptr_t)arg1;
+            if (out && !user_range_ok(out, sizeof(*out))) { regs->eax = (uint32_t)-1; break; }
+            rtc_get_time(&kt);
+            if (out && copy_to_user(out, &kt, sizeof(kt)) != 0) { regs->eax = (uint32_t)-1; break; }
+            regs->eax = 0;
+            break;
+        }
+
         case SYS_MEMINFO:
         {
             uint32_t* total = (uint32_t*)(uintptr_t)arg1;
@@ -1044,6 +1056,19 @@ void __attribute__((cdecl)) i686_Syscall_Handler(Registers* regs)
             { regs->eax = (uint32_t)-1; break; }
             regs->eax = (uint32_t)fb_present_text(kcells, t.cols, t.rows, t.scale,
                                                  t.cursor_x, t.cursor_y, t.cursor_visible);
+            break;
+        }
+
+        case SYS_FB_GET_FONT:
+        {
+            // Copy the captured 8x16 VGA font (256*32 bytes) to userland so
+            // the GUI's ARGB compositor can render text with exact parity.
+            static uint8_t kfont[256 * 32];
+            uint8_t* out = (uint8_t*)(uintptr_t)arg1;
+            if (out == NULL || !user_range_ok(out, sizeof(kfont))) { regs->eax = (uint32_t)-1; break; }
+            if (fb_get_font(kfont) != 0) { regs->eax = (uint32_t)-1; break; }
+            if (copy_to_user(out, kfont, sizeof(kfont)) != 0) { regs->eax = (uint32_t)-1; break; }
+            regs->eax = 0;
             break;
         }
 
