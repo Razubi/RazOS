@@ -503,7 +503,7 @@ static void cmd_rm(int argc, char** argv) {
 
 static void cmd_mkdir(int argc, char** argv) {
     if (argc < 2) { puts("Usage: mkdir <dir>"); return; }
-    if (mkdir(argv[1]) != 0)
+    if (mkdir(argv[1], 0755) != 0)
         printf("mkdir: cannot create '%s'\n", argv[1]);
 }
 

@@ -1,5 +1,6 @@
 #include <stdlib.h>
 #include <string.h>
+#include <stdio.h>
 
 static void swap_bytes(unsigned char* a, unsigned char* b, size_t size)
 {
@@ -67,4 +68,92 @@ void* bsearch(const void* key, const void* base, size_t nmemb, size_t size,
             hi = mid;
     }
     return 0;
+}
+
+int system(const char* command)
+{
+    // RazOS has no POSIX command shell; report "no shell available".
+    (void)command;
+    return command ? -1 : 1;
+}
+
+void __assert_fail(const char* expr, const char* file, int line)
+{
+    fprintf(stderr, "assertion failed: %s (%s:%d)\n",
+            expr ? expr : "?", file ? file : "?", line);
+    exit(134); // 128 + SIGABRT
+}
+
+double strtod(const char* s, char** endptr)
+{
+    if (!s)
+    {
+        if (endptr) *endptr = (char*)s;
+        return 0.0;
+    }
+    const char* p = s;
+    while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r')
+        p++;
+    int neg = 0;
+    if (*p == '+' || *p == '-')
+    {
+        neg = (*p == '-');
+        p++;
+    }
+    double v = 0.0;
+    int any = 0;
+    while (*p >= '0' && *p <= '9')
+    {
+        v = v * 10.0 + (double)(*p - '0');
+        p++;
+        any = 1;
+    }
+    if (*p == '.')
+    {
+        p++;
+        double scale = 0.1;
+        while (*p >= '0' && *p <= '9')
+        {
+            v += (double)(*p - '0') * scale;
+            scale *= 0.1;
+            p++;
+            any = 1;
+        }
+    }
+    if (any && (*p == 'e' || *p == 'E'))
+    {
+        const char* e = p + 1;
+        int eneg = 0;
+        if (*e == '+' || *e == '-')
+        {
+            eneg = (*e == '-');
+            e++;
+        }
+        if (*e >= '0' && *e <= '9')
+        {
+            int exp = 0;
+            while (*e >= '0' && *e <= '9')
+            {
+                if (exp < 1000)
+                    exp = exp * 10 + (*e - '0');
+                e++;
+            }
+            for (int i = 0; i < exp; i++)
+                v = eneg ? v / 10.0 : v * 10.0;
+            p = e;
+        }
+    }
+    if (endptr)
+        *endptr = (char*)(any ? p : s);
+    return neg ? -v : v;
+}
+
+double atof(const char* s)
+{
+    return strtod(s, 0);
+}
+
+float strtof(const char* s, char** endptr)
+{
+    return (float)strtod(s, endptr);
 }

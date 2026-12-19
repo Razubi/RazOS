@@ -16,9 +16,16 @@ extern FILE* stdin;
 extern FILE* stdout;
 extern FILE* stderr;
 
+// ISO C stdio constants (fseek whence values).
+#ifndef SEEK_SET
+#define SEEK_SET 0
+#define SEEK_CUR 1
+#define SEEK_END 2
+#endif
+
 #define EOF (-1)
 
-void putchar(char c);
+int putchar(int c);
 void puts(const char* str);
 int printf(const char* fmt, ...);
 
@@ -36,8 +43,10 @@ int fputc(int c, FILE* stream);
 int fflush(FILE* stream);
 
 int fprintf(FILE* stream, const char* fmt, ...);
+int vfprintf(FILE* stream, const char* fmt, va_list ap);
 int sprintf(char* str, const char* fmt, ...);
 int snprintf(char* str, size_t size, const char* fmt, ...);
 int vsnprintf(char* str, size_t size, const char* fmt, va_list ap);
 int sscanf(const char* str, const char* fmt, ...);
 int remove(const char* path);
+int rename(const char* oldPath, const char* newPath);

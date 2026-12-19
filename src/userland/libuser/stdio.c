@@ -9,9 +9,19 @@
 #include <stdint.h>
 #include <ctype.h>
 
+// Buffered read-ahead for regular files (fopen). Std streams and fdopen'd
+// descriptors stay unbuffered: raw reads elsewhere (e.g. a game polling
+// stdin) would otherwise lose bytes stranded in the buffer.
+#define FILE_BUFSZ 8192
+
 struct FILE
 {
     int fd;
+    unsigned char buf[FILE_BUFSZ];
+    unsigned int rpos;   // next unread byte in buf
+    unsigned int rlen;   // valid bytes in buf
+    int buffered;        // 1 when buf is used (fopen'd regular files)
+    int eof;
 };
 
 static FILE g_file_pool[8];
@@ -476,6 +486,13 @@ int fprintf(FILE* stream, const char* fmt, ...)
     return r;
 }
 
+int vfprintf(FILE* stream, const char* fmt, va_list ap)
+{
+    if (!stream)
+        return -1;
+    return vfprintf_fd(stream->fd, fmt, ap);
+}
+
 int printf(const char* fmt, ...)
 {
     va_list ap;
@@ -487,15 +504,62 @@ int printf(const char* fmt, ...)
 
 // --- unbuffered FILE* basics ---
 
-void putchar(char c)
+int putchar(int c)
 {
-    (void)write(FD_STDOUT, &c, 1);
+    char ch = (char)c;
+    (void)write(FD_STDOUT, &ch, 1);
+    return (unsigned char)ch;
+}
+
+// --- buffered reads ------------------------------------------------------
+
+// Refill the read buffer. Returns the number of bytes read (<= 0 at EOF/error).
+static int file_refill(FILE* f)
+{
+    if (!f->buffered)
+        return 0;
+    int r = read(f->fd, f->buf, (int)sizeof(f->buf));
+    if (r <= 0)
+    {
+        f->rpos = f->rlen = 0;
+        if (r == 0)
+            f->eof = 1;
+        return r;
+    }
+    f->rpos = 0;
+    f->rlen = (unsigned int)r;
+    return r;
+}
+
+// Next byte, or -1 at EOF/error.
+static int file_getc(FILE* f)
+{
+    if (f->buffered)
+    {
+        if (f->rpos >= f->rlen && file_refill(f) <= 0)
+            return -1;
+        return f->buf[f->rpos++];
+    }
+    unsigned char c;
+    int r = read(f->fd, &c, 1);
+    return r == 1 ? c : -1;
+}
+
+// Discard unread buffered bytes, seeking the fd back so the logical file
+// position is preserved (needed before writes and seeks).
+static void file_drop_read_ahead(FILE* f)
+{
+    long unread = (long)(f->rlen - f->rpos);
+    f->rpos = f->rlen = 0;
+    if (unread > 0)
+        (void)lseek(f->fd, -unread, SEEK_CUR);
 }
 
 int fputc(int c, FILE* stream)
 {
     if (!stream)
         return EOF;
+    file_drop_read_ahead(stream);
     char ch = (char)c;
     if (write(stream->fd, &ch, 1) != 1)
         return EOF;
@@ -506,6 +570,7 @@ int fputs(const char* s, FILE* stream)
 {
     if (!stream || !s)
         return EOF;
+    file_drop_read_ahead(stream);
     size_t len = strlen(s);
     if (len > 0 && write_all(stream->fd, s, len) < 0)
         return EOF;
@@ -560,6 +625,11 @@ FILE* fopen(const char* path, const char* mode)
         return (FILE*)0;
     }
     f->fd = fd;
+    f->rpos = f->rlen = 0;
+    f->eof = 0;
+    // Buffer regular-file reads (the WAD/ELF access pattern is many small
+    // reads); this is what makes binary fread() efficient.
+    f->buffered = 1;
     return f;
 }
 
@@ -570,12 +640,13 @@ int fclose(FILE* stream)
     if (stream == stdin || stream == stdout || stream == stderr)
         return 0;
     int r = close(stream->fd);
-    for (int i=0;i<8;i++){ if (&g_file_pool[i]==stream){ g_file_used[i]=0; stream->fd=-1; break; } }
+    for (int i=0;i<8;i++){ if (&g_file_pool[i]==stream){ g_file_used[i]=0; stream->fd=-1; stream->rpos=stream->rlen=0; stream->buffered=0; stream->eof=0; break; } }
     return r < 0 ? EOF : 0;
 }
 
 // Wrap an already-open descriptor in a FILE* (mode only selects binary/text,
 // which makes no difference on RazOS). The descriptor is closed by fclose().
+// No read-ahead: the descriptor may carry externally-managed state.
 FILE* fdopen(int fd, const char* mode)
 {
     (void)mode;
@@ -586,14 +657,20 @@ FILE* fdopen(int fd, const char* mode)
     if (!f)
         return (FILE*)0;
     f->fd = fd;
+    f->rpos = f->rlen = 0;
+    f->buffered = 0;
+    f->eof = 0;
     return f;
 }
 
-// Streams are unbuffered descriptors, so seeking is a plain lseek().
+// Seeking drops the read-ahead buffer; for SEEK_CUR the fd has already moved
+// past the logical position by the unread byte count, so compensate.
 int fseek(FILE* stream, long offset, int whence)
 {
     if (!stream)
         return -1;
+    file_drop_read_ahead(stream); // fd returns to the logical position
+    stream->eof = 0;
     return lseek(stream->fd, offset, whence) < 0 ? -1 : 0;
 }
 
@@ -601,13 +678,16 @@ long ftell(FILE* stream)
 {
     if (!stream)
         return -1;
-    return (long)lseek(stream->fd, 0, SEEK_CUR);
+    long pos = (long)lseek(stream->fd, 0, SEEK_CUR);
+    if (pos < 0)
+        return -1;
+    return pos - (long)(stream->rlen - stream->rpos);
 }
 
 void rewind(FILE* stream)
 {
     if (stream)
-        (void)lseek(stream->fd, 0, SEEK_SET);
+        (void)fseek(stream, 0, SEEK_SET);
 }
 
 size_t fread(void* ptr, size_t size, size_t nmemb, FILE* stream)
@@ -619,10 +699,24 @@ size_t fread(void* ptr, size_t size, size_t nmemb, FILE* stream)
     unsigned char* out = (unsigned char*)ptr;
     while (done < total)
     {
-        int r = read(stream->fd, out + done, total - done);
-        if (r <= 0)
-            break;
-        done += (size_t)r;
+        if (stream->buffered)
+        {
+            if (stream->rpos >= stream->rlen && file_refill(stream) <= 0)
+                break;
+            size_t avail = stream->rlen - stream->rpos;
+            size_t want = total - done;
+            size_t n = avail < want ? avail : want;
+            memcpy(out + done, stream->buf + stream->rpos, n);
+            stream->rpos += (unsigned int)n;
+            done += n;
+        }
+        else
+        {
+            int r = read(stream->fd, out + done, total - done);
+            if (r <= 0)
+                break;
+            done += (size_t)r;
+        }
     }
     return done / size;
 }
@@ -631,6 +725,7 @@ size_t fwrite(const void* ptr, size_t size, size_t nmemb, FILE* stream)
 {
     if (!stream || !ptr || size == 0 || nmemb == 0)
         return 0;
+    file_drop_read_ahead(stream);
     size_t total = size * nmemb;
     if (write_all(stream->fd, (const char*)ptr, total) < 0)
         return 0;
@@ -644,15 +739,14 @@ char* fgets(char* s, int size, FILE* stream)
     int i = 0;
     while (i < size - 1)
     {
-        char c = 0;
-        int r = read(stream->fd, &c, 1);
-        if (r <= 0)
+        int c = file_getc(stream);
+        if (c < 0)
         {
             if (i == 0)
                 return (char*)0;
             break;
         }
-        s[i++] = c;
+        s[i++] = (char)c;
         if (c == '\n')
             break;
     }
@@ -682,6 +776,14 @@ const char* strerror(int err)
         case ENOSYS: return "Function not implemented";
         default: return "Unknown error";
     }
+}
+
+int remove(const char* path)
+{
+    // POSIX: remove() handles regular files (unlink) and empty dirs (rmdir).
+    if (unlink(path) == 0)
+        return 0;
+    return rmdir(path);
 }
 
 void perror(const char* s)

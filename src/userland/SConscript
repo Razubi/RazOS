@@ -19,6 +19,7 @@ env.Append(
 libuser_sources = [
     env.File('libuser/syscalls.c').srcnode().path,
     env.File('libuser/stdio.c').srcnode().path,
+    env.File('libuser/scanf.c').srcnode().path,
     env.File('libuser/string.c').srcnode().path,
     env.File('libuser/malloc.c').srcnode().path,
     env.File('libuser/time.c').srcnode().path,
@@ -40,20 +41,47 @@ crt0 = env.Object(os.path.relpath(env.File('libuser/crt0.c').srcnode().path,
 # gui is listed first so it's the one embedded and run by the kernel;
 # it spawns the shell (/bin/shell.elf) inside its terminal window.
 # Multi-source programs; anything not listed is a single <name>/<name>.c.
+# doom: the doomgeneric core under doom/doomgeneric plus the RazOS backend
+# (which provides main()). w_file_stdc.c is replaced by doom/w_file_memory.c,
+# which preloads the WAD into memory instead of re-reading it from disk.
+_doom_core = sorted(f for f in os.listdir(env.Dir('doom/doomgeneric').srcnode().abspath)
+                    if f.endswith('.c') and f != 'w_file_stdc.c')
 program_sources = {
     'gui': ['gui/gui.c', 'gui/term.c', 'gui/wm.c', 'gui/manta.c',
             'gui/session.c', 'gui/input.c', 'gui/clipboard.c'],
+    'doom': ['doom/doomgeneric_razos.c', 'doom/w_file_memory.c'] +
+            ['doom/doomgeneric/' + f for f in _doom_core],
+}
+
+# Per-program extra preprocessor definitions and include paths.
+program_defines = {
+    'doom': ['NORMALUNIX', 'DOOMGENERIC_RESX=320', 'DOOMGENERIC_RESY=200'],
+}
+program_includes = {
+    # Doom's sources include each other by bare file name.
+    'doom': ['doom/doomgeneric'],
+}
+program_linkflags = {
+    # The kernel ELF loader rejects files over 1 MiB; doom's debug info
+    # pushes the unstripped ELF to ~1.4 MiB, so strip the linked binary.
+    'doom': ['-s'],
 }
 
 program_names = ['gui', 'shell', 'hello', 'mico', 'ls', 'cat', 'echo',
                  'cp', 'head', 'tail', 'grep', 'hexdump', 'date', 'sleep',
-                 'fbtest', 'ptytest', 'arakio']
+                 'fbtest', 'ptytest', 'arakio', 'doom']
 program_nodes = []
 
 flat_binaries = []
 
 for name in program_names:
     prog_env = env.Clone()
+    if name in program_defines:
+        prog_env.Append(CPPDEFINES = program_defines[name])
+    if name in program_includes:
+        prog_env.Append(CPPPATH = program_includes[name])
+    if name in program_linkflags:
+        prog_env.Append(LINKFLAGS = program_linkflags[name])
     sources = program_sources.get(name, [f'{name}/{name}.c'])
     objs = []
     for src in sources:

@@ -386,8 +386,9 @@ int unlink(const char* path)
     return wrap_err(syscall1(SYS_UNLINK, (int)(uintptr_t)path));
 }
 
-int mkdir(const char* path)
+int mkdir(const char* path, unsigned int mode)
 {
+    (void)mode; // FAT has no permission bits
     return wrap_err(syscall1(SYS_MKDIR, (int)(uintptr_t)path));
 }
 

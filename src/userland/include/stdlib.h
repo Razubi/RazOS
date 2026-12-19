@@ -28,3 +28,10 @@ void qsort(void* base, size_t nmemb, size_t size,
            int (*compar)(const void*, const void*));
 void* bsearch(const void* key, const void* base, size_t nmemb, size_t size,
               int (*compar)(const void*, const void*));
+
+// No POSIX shell exists on RazOS, so system() cannot run commands: it
+// returns -1 (and 1 for a NULL command, matching "no shell available").
+int system(const char* command);
+
+// Environment lookup (defined in libuser/syscalls.c; also in <unistd.h>).
+char* getenv(const char* name);

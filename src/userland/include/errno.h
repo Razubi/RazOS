@@ -12,6 +12,7 @@ extern int errno;
 #define ENOMEM  12
 #define EACCES  13
 #define EFAULT  14
+#define EISDIR  21
 #define EINVAL  22
 #define ENOSPC  28
 #define EPIPE   32

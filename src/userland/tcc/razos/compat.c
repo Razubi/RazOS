@@ -316,93 +316,6 @@ unsigned long long strtoull(const char* s, char** endptr, int base)
     return parse_ull(s, endptr, base, &neg);
 }
 
-// ---- sscanf (subset: %d %u %x %s %c and literal characters) -----------------
-
-int sscanf(const char* str, const char* fmt, ...)
-{
-    va_list ap;
-    va_start(ap, fmt);
-    const char* s = str;
-    int matched = 0;
-
-    while (*fmt)
-    {
-        if (*fmt == ' ' || *fmt == '\t')
-        {
-            while (*s == ' ' || *s == '\t' || *s == '\n')
-                s++;
-            fmt++;
-            continue;
-        }
-        if (*fmt != '%')
-        {
-            if (*s != *fmt)
-                break;
-            s++;
-            fmt++;
-            continue;
-        }
-
-        fmt++;
-        int lng = 0;
-        while (*fmt == 'l')
-        {
-            lng++;
-            fmt++;
-        }
-        char conv = *fmt++;
-        if (conv == '%')
-        {
-            if (*s != '%')
-                break;
-            s++;
-            continue;
-        }
-        while (*s == ' ' || *s == '\t' || *s == '\n')
-            s++;
-        if (!*s)
-            break;
-
-        if (conv == 'd' || conv == 'u' || conv == 'x' || conv == 'i')
-        {
-            char* end;
-            int base = (conv == 'x') ? 16 : (conv == 'i' ? 0 : 10);
-            long long v = strtoll(s, &end, base);
-            if (end == s)
-                break;
-            if (lng >= 2)
-                *va_arg(ap, long long*) = v;
-            else if (lng == 1)
-                *va_arg(ap, long*) = (long)v;
-            else
-                *va_arg(ap, int*) = (int)v;
-            s = end;
-            matched++;
-        }
-        else if (conv == 's')
-        {
-            char* out = va_arg(ap, char*);
-            while (*s && *s != ' ' && *s != '\t' && *s != '\n')
-                *out++ = *s++;
-            *out = '\0';
-            matched++;
-        }
-        else if (conv == 'c')
-        {
-            char* out = va_arg(ap, char*);
-            *out = *s++;
-            matched++;
-        }
-        else
-        {
-            break;
-        }
-    }
-
-    va_end(ap);
-    return matched;
-}
-
 // ---- mprotect ---------------------------------------------------------------
 // RazOS user pages are always writable+executable (no NX support), so there is
 // nothing to change.
@@ -417,10 +330,6 @@ int mprotect(void* addr, size_t len, int prot)
 
 // ---- misc POSIX helpers ------------------------------------------------------
 
-int remove(const char* path)
-{
-    return unlink(path);
-}
 
 // execvp is provided by libuser (src/userland/libuser/syscalls.c), which is
 // linked into both this binary and the runtime libc.a. Defining it here too

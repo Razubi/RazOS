@@ -74,10 +74,24 @@ static bool ata_wait_data(void)
             return false;
         if ((status & ATA_SR_BSY) == 0 && (status & ATA_SR_DRQ) != 0)
             return true;
-        if (ata_wait_step())
-            sleeps++;
-        else
+        // Poll before sleeping: DRQ normally arrives within microseconds, and
+        // hlt on the first busy check costs a full timer tick whenever the
+        // ATA IRQ was serviced before the hlt (observed as a ~10 ms/sector
+        // stall during large reads, e.g. loading a WAD).
+        if (spins < ATA_SPIN_BUDGET / 2)
+        {
+            i686_iowait();
             spins++;
+        }
+        else if (ata_wait_step())
+        {
+            sleeps++;
+        }
+        else
+        {
+            i686_iowait();
+            spins++;
+        }
     }
     return false;
 }

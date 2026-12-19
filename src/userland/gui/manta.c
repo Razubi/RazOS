@@ -360,7 +360,7 @@ void manta_delete_selected(void)
     char path[160];
     manta_child_path(path, sizeof(path), e->name);
 
-    (void)mkdir("/.trash"); // already exists is fine
+    (void)mkdir("/.trash", 0755); // already exists is fine
     char dest[192];
     snprintf(dest, sizeof(dest), "/.trash/%s", e->name);
     for (int i = 1; i < 100; i++)
@@ -436,7 +436,7 @@ static void manta_prompt_commit(void)
     {
         char path[160];
         manta_child_path(path, sizeof(path), g_MantaInput);
-        manta_set_msg(mkdir(path) == 0 ? "Folder created" : "mkdir failed");
+        manta_set_msg(mkdir(path, 0755) == 0 ? "Folder created" : "mkdir failed");
         manta_load(g_MantaPath);
     }
     else if (kind == MP_RENAME)

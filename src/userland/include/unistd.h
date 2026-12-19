@@ -100,8 +100,9 @@ int getcwd(char* buf, unsigned int size);
 int chdir(const char* path);
 
 // Filesystem mutations. Return 0 on success, -1 on error.
+// mkdir's mode is accepted for POSIX compatibility; FAT has no permission bits.
 int unlink(const char* path);
-int mkdir(const char* path);
+int mkdir(const char* path, unsigned int mode);
 int rmdir(const char* path);
 int rename(const char* oldPath, const char* newPath);
 int truncate(const char* path, unsigned int newSize);
