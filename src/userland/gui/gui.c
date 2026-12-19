@@ -16,7 +16,9 @@
 // and visible at the same time.
 //
 // Design language blends macOS (menubar, traffic lights), Windows 11 (window
-// controls, taskbar) and Parrot OS (dark theme, green accent).
+// controls, taskbar) and Parrot OS (dark theme, green accent). The terminal
+// uses a dark background so bright ANSI colors stay legible, and desktop
+// icons show a filled green highlight on hover/selection.
 
 #include <stdio.h>
 #include <unistd.h>
@@ -34,9 +36,14 @@
 #define DESK_BOT     20
 #define TASKBAR_Y    21
 
+// Default terminal attribute: light gray on black. The desktop uses a dark
+// theme with a green accent; a light-gray console background made the shell's
+// bright-cyan/green ANSI colors unreadable and clashed with Manta's dark list.
+#define TERM_DEFAULT_ATTR 0x0F
+
 // Terminal windows: TERM_W text columns + 1 scrollbar column, inside borders.
-#define TERM_W        56
-#define TERM_VIEW     12     // default viewport rows
+#define TERM_W        64
+#define TERM_VIEW     16     // default viewport rows
 #define TERM_WIN_W    (TERM_W + 3)          // borders + text + scrollbar
 #define TERM_WIN_H    (TERM_VIEW + 2)       // title bar + viewport + bottom
 #define TERM_MAX_LINES 200
@@ -99,18 +106,18 @@ static void term_new_line(Term* t)
     if (t->curRow >= TERM_MAX_LINES)
         t->curRow = TERM_MAX_LINES - 1;
     for (int i = 0; i < TERM_W; i++)
-        term_put_cell(t, t->curRow, i, ' ', 0x07);
+        term_put_cell(t, t->curRow, i, ' ', TERM_DEFAULT_ATTR);
 }
 
 static void term_clear(Term* t)
 {
     for (int r = 0; r < TERM_MAX_LINES; r++)
         for (int c = 0; c < TERM_W; c++)
-            term_put_cell(t, r, c, ' ', 0x07);
+            term_put_cell(t, r, c, ' ', TERM_DEFAULT_ATTR);
     t->lines = 1;
     t->curRow = 0;
     t->curCol = 0;
-    t->curAttr = 0x07;
+    t->curAttr = TERM_DEFAULT_ATTR;
     t->escState = 0;
     t->csiParams[0] = t->csiParams[1] = t->csiParams[2] = t->csiParams[3] = -1;
     t->csiCount = 0;
@@ -163,14 +170,14 @@ static void term_sgr(Term* t)
     int n = t->csiCount;
     if (n <= 0 || (n == 1 && t->csiParams[0] < 0))
     {
-        t->curAttr = 0x07;
+        t->curAttr = TERM_DEFAULT_ATTR;
         return;
     }
     for (int i = 0; i < n && i < 4; i++)
     {
         int p = t->csiParams[i] < 0 ? 0 : t->csiParams[i];
         if (p == 0)
-            t->curAttr = 0x07;
+            t->curAttr = TERM_DEFAULT_ATTR;
         else if (p == 1)
             t->curAttr |= 0x08;
         else if (p == 7 || p == 27)
@@ -178,7 +185,7 @@ static void term_sgr(Term* t)
         else if (p >= 30 && p <= 37)
             t->curAttr = (unsigned char)((t->curAttr & 0xF0) | kAnsiToVga[p - 30]);
         else if (p == 39)
-            t->curAttr = (unsigned char)((t->curAttr & 0xF0) | 0x07);
+            t->curAttr = (unsigned char)((t->curAttr & 0xF0) | (TERM_DEFAULT_ATTR & 0x0F));
         else if (p >= 40 && p <= 47)
             t->curAttr = (unsigned char)((t->curAttr & 0x0F) | (kAnsiToVga[p - 40] << 4));
         else if (p == 49)
@@ -497,8 +504,14 @@ static int start_session(const char* path, char* const* argv, int* inFd, int* ou
     (void)name;
     int inPipe[2];
     int outPipe[2];
-    if (pipe(inPipe) != 0 || pipe(outPipe) != 0)
+    if (pipe(inPipe) != 0)
         return -1;
+    if (pipe(outPipe) != 0)
+    {
+        close(inPipe[0]);
+        close(inPipe[1]);
+        return -1;
+    }
 
     int savedIn = dup(0);
     int savedOut = dup(1);
@@ -720,6 +733,11 @@ static void manta_parent_path(char* out, unsigned int cap)
         snprintf(out, cap, "/");
         return;
     }
+    // Drop any trailing slash first ("/usr/" -> "/usr") so the parent of
+    // "/usr/local/" is "/usr", not "/usr/".
+    while (len > 1 && out[len - 1] == '/')
+        out[--len] = '\0';
+    // Find the last '/' and truncate the path there.
     while (len > 1 && out[len - 1] != '/')
         len--;
     if (len > 1)
@@ -780,13 +798,13 @@ static void win_init(void)
 {
     memset(g_Win, 0, sizeof(g_Win));
 
-    g_Win[APP_MANTA].x = 14; g_Win[APP_MANTA].y = 4;
+    g_Win[APP_MANTA].x = 13; g_Win[APP_MANTA].y = 2;
     g_Win[APP_MANTA].w = MANTA_WIN_W; g_Win[APP_MANTA].h = MANTA_WIN_H;
 
-    g_Win[APP_MICO].x = 18; g_Win[APP_MICO].y = 6;
+    g_Win[APP_MICO].x = 10; g_Win[APP_MICO].y = 3;
     g_Win[APP_MICO].w = TERM_WIN_W; g_Win[APP_MICO].h = TERM_WIN_H;
 
-    g_Win[APP_SHELL].x = 16; g_Win[APP_SHELL].y = 2;
+    g_Win[APP_SHELL].x = 12; g_Win[APP_SHELL].y = 2;
     g_Win[APP_SHELL].w = TERM_WIN_W; g_Win[APP_SHELL].h = TERM_WIN_H;
 }
 
@@ -852,7 +870,11 @@ static void win_close(int app)
     if (app == APP_MICO)
     {
         if (g_MicoPid > 0)
+        {
             kill(g_MicoPid, SIGTERM);
+            int st = 0;
+            waitpid(g_MicoPid, &st, 0); // reap so the child does not zombie
+        }
         if (g_MicoIn >= 0) { close(g_MicoIn); g_MicoIn = -1; }
         if (g_MicoOut >= 0) { close(g_MicoOut); g_MicoOut = -1; }
         g_MicoPid = -1;
@@ -1139,6 +1161,9 @@ static void menu_action(int act)
 // Composition: desktop, windows, menubar, taskbar, menus
 // ---------------------------------------------------------------------------
 static int g_DesktopSel = -1; // keyboard-selected desktop icon
+static const char* const g_DesktopLabels[3] = { "Manta", "Mico", "Terminal" };
+
+static int icon_at(int mx, int my); // defined with input handling
 
 static void compose_desktop(ScreenCell frame[25][80])
 {
@@ -1149,19 +1174,30 @@ static void compose_desktop(ScreenCell frame[25][80])
             frame[y][x].attr = 0x00;
         }
 
-    // Desktop icons: a colored block with a label underneath.
-    static const char* const labels[3] = { "Manta", "Mico", "Terminal" };
+    // Faint wallpaper watermark (windows draw over it).
+    frame_puts(frame, 10, 37, "RazOS", 0x08);
+    frame_puts(frame, 11, 31, "desktop - 1280x720", 0x01);
+
+    // Desktop icons: a colored block with a label underneath. Hover and
+    // keyboard selection paint a filled highlight behind both rows so the
+    // interactive state is obvious (color alone is not an affordance).
     static const unsigned char colors[3] = { 0x2F, 0x1F, 0x8F }; // green/blue/gray
     for (int i = 0; i < 3; i++)
     {
         int row = 2 + i * 3;
-        int attr = colors[i];
-        if (g_DesktopSel == i)
-            attr = (unsigned char)(attr ^ 0x0F); // highlight tint
+        int hovered = (icon_at(g_MouseX, g_MouseY) == i);
+        int selected = (g_DesktopSel == i || hovered);
+        if (selected)
+        {
+            int w = (int)strlen(g_DesktopLabels[i]);
+            frame_fill(frame, row, 1, w + 2, ' ', 0x2A);     // green highlight bar
+            frame_fill(frame, row + 1, 1, w + 2, ' ', 0x2A);
+        }
+        int attr = selected ? 0x2F : colors[i];
         frame_put(frame, row, 2, (char)0xDB, attr);
         frame_put(frame, row, 3, (char)0xDB, attr);
         frame_put(frame, row, 4, (char)0xDB, attr);
-        frame_puts(frame, row + 1, 2, labels[i], g_DesktopSel == i ? 0x2F : 0x0F);
+        frame_puts(frame, row + 1, 2, g_DesktopLabels[i], selected ? 0x2F : 0x0F);
     }
 }
 
@@ -1170,7 +1206,7 @@ static void compose_terminal_content(ScreenCell frame[25][80], int app, int ix, 
     Term* t = term_for(app);
 
     for (int y = 0; y < ih; y++)
-        frame_fill(frame, iy + y, ix, iw, ' ', 0x07);
+        frame_fill(frame, iy + y, ix, iw, ' ', TERM_DEFAULT_ATTR);
 
     int rows = ih;
     term_clamp_scroll(t, rows);
@@ -1220,10 +1256,22 @@ static void compose_manta_content(ScreenCell frame[25][80], int ix, int iy, int 
 
     manta_clamp();
 
-    // --- toolbar: path ---
+    // --- toolbar: path on the left, view state on the right ---
     frame_fill(frame, iy, ix, iw, ' ', 0x00);
     frame_put(frame, iy, ix, (char)0x10, 0x0A);
     frame_puts(frame, iy, ix + 2, g_MantaPath, 0x0F);
+    {
+        static const char* const sortNames[4] = { "name^", "name v", "size^", "size v" };
+        char info[64];
+        snprintf(info, sizeof(info), "%s%s%s %s%s",
+                 g_MantaFilter[0] ? "[" : "", g_MantaFilter,
+                 g_MantaFilter[0] ? "] " : "",
+                 sortNames[g_MantaSort],
+                 g_MantaClip[0] ? (g_MantaClipCut ? " cut" : " copy") : "");
+        int infx = ix + iw - (int)strlen(info);
+        if (infx > ix + 2 + (int)strlen(g_MantaPath) + 1)
+            frame_puts(frame, iy, infx, info, 0x08);
+    }
 
     // --- sidebar ---
     for (int y = listTop; y <= statusY - 1; y++)
@@ -1327,18 +1375,57 @@ static void compose_window(ScreenCell frame[25][80], int app)
     unsigned char border = focused ? 0x0A : 0x08;
     unsigned char titleBg = focused ? 0x8F : 0x80;
 
+    // Drop shadow: one cell right and below, dimming whatever is behind.
+    if (w->x + w->w < 80)
+        for (int y = w->y + 1; y <= w->y + w->h && y <= DESK_BOT; y++)
+            frame_put(frame, y, w->x + w->w, ' ', 0x08);
+    if (w->y + w->h <= DESK_BOT)
+        for (int x = w->x + 2; x <= w->x + w->w && x < 80; x++)
+            frame_put(frame, w->y + w->h, x, ' ', 0x08);
+
     // Title bar.
     for (int x = w->x; x < w->x + w->w; x++)
         frame_put(frame, w->y, x, ' ', titleBg);
     frame_put(frame, w->y, w->x, (char)0xDA, border);
     frame_put(frame, w->y, w->x + w->w - 1, (char)0xBF, border);
-    frame_put(frame, w->y, w->x + 2, (char)0x07, 0x8C); // red: close
-    frame_put(frame, w->y, w->x + 4, (char)0x07, 0x8E); // yellow: minimize
-    frame_put(frame, w->y, w->x + 6, (char)0x07, 0x8A); // green: maximize
+    {
+        // Traffic lights; hovering fills the dot with its color.
+        int hov = (g_MouseY == w->y);
+        frame_put(frame, w->y, w->x + 2, (char)0x07, (hov && g_MouseX == w->x + 2) ? 0xCF : 0x8C);
+        frame_put(frame, w->y, w->x + 4, (char)0x07, (hov && g_MouseX == w->x + 4) ? 0xE0 : 0x8E);
+        frame_put(frame, w->y, w->x + 6, (char)0x07, (hov && g_MouseX == w->x + 6) ? 0xA0 : 0x8A);
+    }
     const char* title = app_title(app);
-    int tx = w->x + (w->w - (int)strlen(title)) / 2;
-    frame_puts(frame, w->y, tx, title, titleBg);
-    frame_puts(frame, w->y, w->x + w->w - 4, "[X]", focused ? 0x8C : 0x80);
+    int titleLen = (int)strlen(title);
+    int tx = w->x + (w->w - titleLen) / 2;
+    // Keep the title clear of the traffic lights on the left and [X] on the
+    // right: clamp it to the free span and truncate rather than overlap.
+    int lo = w->x + 8;
+    int hi = w->x + w->w - 5;
+    if (tx < lo) tx = lo;
+    if (tx + titleLen > hi)
+    {
+        if (hi - lo < 1)
+            tx = lo; // clamp instead of -1; truncation logic will handle it
+        else
+            tx = hi - titleLen;
+    }
+    if (tx >= w->x)
+    {
+        int maxLen = hi - tx;
+        if (maxLen > titleLen) maxLen = titleLen;
+        if (maxLen > 0)
+        {
+            for (int i = 0; i < maxLen; i++)
+                frame_put(frame, w->y, tx + i, title[i], titleBg);
+        }
+    }
+    {
+        int closeHover = (g_MouseY == w->y && g_MouseX >= w->x + w->w - 4 &&
+                          g_MouseX <= w->x + w->w - 2);
+        frame_puts(frame, w->y, w->x + w->w - 4, "[X]",
+                   closeHover ? 0xCF : (focused ? 0x4F : 0x80));
+    }
 
     // Interior.
     for (int y = w->y + 1; y <= w->y + w->h - 2; y++)
@@ -1380,9 +1467,11 @@ static void compose_menubar(ScreenCell frame[25][80])
         for (int i = 0; i < g_MenuTitleCount; i++)
         {
             g_MenuTitleX[i] = mx;
-            unsigned char attr = (g_MenuOpen == i) ? 0x2F : (i == 0 ? 0x0F : 0x08);
+            int len = (int)strlen(g_MenuDefs[i].title);
+            int hovered = (g_MouseY == MENUBAR_Y && g_MouseX >= mx && g_MouseX < mx + len);
+            unsigned char attr = (g_MenuOpen == i || hovered) ? 0x2F : (i == 0 ? 0x0F : 0x08);
             frame_puts(frame, MENUBAR_Y, mx, g_MenuDefs[i].title, attr);
-            mx += (int)strlen(g_MenuDefs[i].title) + 2;
+            mx += len + 2;
         }
     }
 
@@ -1414,6 +1503,9 @@ static void compose_taskbar(ScreenCell frame[25][80])
             attr = 0x2F;                    // focused
         else
             attr = 0x8F;                    // open in background
+        int len = (int)strlen(labels[a]);
+        if (g_MouseY == TASKBAR_Y && g_MouseX >= x0[a] && g_MouseX < x0[a] + len)
+            attr = 0x2F;                    // hover
         frame_puts(frame, TASKBAR_Y, x0[a], labels[a], attr);
     }
 
@@ -1444,10 +1536,11 @@ static void compose_menu_dropdown(ScreenCell frame[25][80])
     for (int i = 0; i < n; i++)
     {
         int y = 2 + i;
-        frame_put(frame, y, x, (char)0xB3, 0x0F);
-        frame_fill(frame, y, x + 1, width - 2, ' ', 0x0F);
-        frame_puts(frame, y, x + 2, items[i].label, 0x0F);
-        frame_put(frame, y, x + width - 1, (char)0xB3, 0x0F);
+        unsigned char ia = (g_MouseY == y && g_MouseX >= x && g_MouseX < x + width) ? 0x2F : 0x0F;
+        frame_put(frame, y, x, (char)0xB3, ia);
+        frame_fill(frame, y, x + 1, width - 2, ' ', ia);
+        frame_puts(frame, y, x + 2, items[i].label, ia);
+        frame_put(frame, y, x + width - 1, (char)0xB3, ia);
     }
     int y = 2 + n;
     frame_put(frame, y, x, (char)0xC0, 0x0F);
@@ -1618,12 +1711,25 @@ static int copy_file(const char* from, const char* to)
     }
     char buf[512];
     int n, rc = 0;
-    while ((n = read(in, buf, sizeof(buf))) > 0)
+    for (;;)
     {
+        n = read(in, buf, sizeof(buf));
+        if (n == -11) // EAGAIN: non-blocking VFS read, retry later
+        {
+            yield();
+            continue;
+        }
+        if (n < 0) { rc = -1; break; }
+        if (n == 0) break;
         int done = 0;
         while (done < n)
         {
             int w = write(out, buf + done, (size_t)(n - done));
+            if (w == -11)
+            {
+                yield();
+                continue;
+            }
             if (w <= 0) { rc = -1; break; }
             done += w;
         }
@@ -1918,8 +2024,8 @@ static void manta_click(int row, int col)
     int listX = sepX + 2;
     int listX1 = ix + iw - 1;
 
-    // Sidebar.
-    if (col >= ix && col < sepX && row >= listTop && row < listTop + 12)
+    // Sidebar: row listTop is the " Places" header, the entries follow it.
+    if (col >= ix && col < sepX && row >= listTop && row <= listTop + MANTA_PLACE_COUNT)
     {
         int rel = row - listTop;
         if (rel >= 1 && rel <= MANTA_PLACE_COUNT)
@@ -1949,7 +2055,10 @@ static int icon_at(int mx, int my)
     for (int i = 0; i < 3; i++)
     {
         int row = 2 + i * 3;
-        if (my >= row && my <= row + 1 && mx >= 2 && mx <= 12)
+        // The selection highlight bar is drawn at col 1 with width
+        // strlen(label) + 2, so match that exactly per icon.
+        int barEnd = (int)strlen(g_DesktopLabels[i]) + 2;
+        if (my >= row && my <= row + 1 && mx >= 1 && mx <= barEnd)
             return i;
     }
     return -1;
@@ -2020,12 +2129,13 @@ static int menu_dropdown_click(int x, int y)
 
 static void mouse_press(int mx, int my)
 {
-    if (g_MenuOpen >= 0 && menu_dropdown_click(mx, my))
+    int hadMenu = g_MenuOpen;
+    if (hadMenu >= 0 && menu_dropdown_click(mx, my))
         return;
 
     if (my == MENUBAR_Y)
     {
-        if (g_MenuOpen < 0)
+        if (hadMenu < 0)
             (void)menubar_click(mx);
         return;
     }

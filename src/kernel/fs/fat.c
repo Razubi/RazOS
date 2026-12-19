@@ -114,6 +114,7 @@ typedef struct
     uint32_t Size;
 } __attribute__((packed)) FAT_DirectoryEntry;
 
+#define FAT_ATTR_READ_ONLY 0x01
 #define FAT_ATTR_DIRECTORY 0x10
 #define FAT_ATTR_VOLUME_ID 0x08
 #define FAT_ATTR_LFN       0x0F
@@ -254,6 +255,8 @@ static int fat_write_fat_byte(uint32_t fatIndex, uint8_t value)
     return fat_sync_fat_sector(sectorInFat);
 }
 
+static uint32_t fat_get_cluster32(uint32_t cluster); // forward decl for FAT32 delegation
+
 static uint32_t fat_get_cluster(uint32_t cluster)
 {
     uint32_t off = fat_entry_offset(cluster);
@@ -274,7 +277,9 @@ static uint32_t fat_get_cluster(uint32_t cluster)
         return fat_eoc_value();
     if (g_FatDriver->FatType == 16)
         return b0 | ((uint16_t)b1 << 8);
-    return b0; // placeholder, fat32 handled below
+    // FAT32: delegate to the full 4-byte reader (normally routed here by
+    // fat_next_cluster, but safe for any direct caller too).
+    return fat_get_cluster32(cluster);
 }
 
 static uint32_t fat_get_cluster32(uint32_t cluster)
@@ -995,15 +1000,22 @@ static uint32_t fat_dir_extend(FatDirRef dir)
 {
     if (dir.isFat16Root)
         return 0;
-    uint32_t c = fat_alloc_cluster();
-    if (c == 0)
-        return 0;
+    // Validate and find the tail BEFORE allocating, so a failure cannot
+    // orphan a freshly allocated cluster.
     if (dir.firstCluster < 2)
         return 0; // caller handles empty dirs separately; shouldn't happen
     uint32_t count = fat_cluster_count_in_chain(dir.firstCluster);
     uint32_t tail = fat_cluster_at(dir.firstCluster, count - 1);
-    if (tail == 0 || fat_set_cluster(tail, c) != 0)
+    if (tail == 0)
         return 0;
+    uint32_t c = fat_alloc_cluster();
+    if (c == 0)
+        return 0;
+    if (fat_set_cluster(tail, c) != 0)
+    {
+        fat_set_cluster(c, 0); // release the orphaned new cluster
+        return 0;
+    }
     return c;
 }
 
@@ -1577,24 +1589,28 @@ int fat_truncate(const char* path, uint32_t newSize)
     FatLookup lk;
     if (fat_lookup(path, &lk) != 0 || !lk.found || lk.isRoot)
         return -1;
-    if (lk.entry.Attributes & FAT_ATTR_DIRECTORY)
+    if (lk.entry.Attributes & (FAT_ATTR_DIRECTORY | FAT_ATTR_READ_ONLY))
         return -1;
 
     uint32_t fc = fat_entry_first_cluster(&lk.entry);
     if (newSize > lk.entry.Size)
     {
+        uint32_t oldSize = lk.entry.Size;
         uint32_t needed = (newSize + fat_cluster_bytes() - 1) / fat_cluster_bytes();
         if (fat_ensure_clusters(&fc, needed) != 0)
             return -1;
-        // Zero any gap between the old size and the new size.
+        // Zero any gap between the old size and the new size. If a sector
+        // read/write fails, roll the chain back so it stays consistent with
+        // the (still unchanged) directory entry instead of leaking orphans.
         uint32_t clusterBytes = fat_cluster_bytes();
-        uint8_t zero[FAT_SECTOR_SIZE];
-        fat_memset(zero, 0, sizeof(zero));
-        for (uint32_t pos = lk.entry.Size; pos < newSize;)
+        for (uint32_t pos = oldSize; pos < newSize;)
         {
             uint32_t cluster = fat_cluster_at(fc, pos / clusterBytes);
             if (cluster == 0)
+            {
+                fat_truncate_chain(&fc, oldSize);
                 return -1;
+            }
             uint32_t lba = fat_cluster_to_lba(cluster) + (pos % clusterBytes) / FAT_SECTOR_SIZE;
             uint32_t off = pos % FAT_SECTOR_SIZE;
             uint32_t chunk = FAT_SECTOR_SIZE - off;
@@ -1602,10 +1618,16 @@ int fat_truncate(const char* path, uint32_t newSize)
                 chunk = newSize - pos;
             uint8_t sector[FAT_SECTOR_SIZE];
             if (!fat_read_sectors(lba, 1, sector))
+            {
+                fat_truncate_chain(&fc, oldSize);
                 return -1;
+            }
             fat_memset(sector + off, 0, chunk);
             if (!fat_write_sectors(lba, 1, sector))
+            {
+                fat_truncate_chain(&fc, oldSize);
                 return -1;
+            }
             pos += chunk;
         }
     }
@@ -1671,27 +1693,33 @@ FAT_File* fat_open_ex(const char* path, int flags)
     int wantWrite = (flags & FAT_O_WRONLY) || (flags & FAT_O_RDWR);
     int isDir = (lk.entry.Attributes & FAT_ATTR_DIRECTORY) != 0;
 
+    // Minimal file permission: a file carrying FAT's read-only attribute
+    // cannot be opened for writing, truncating or appending.
+    if (wantWrite && (lk.entry.Attributes & FAT_ATTR_READ_ONLY))
+        return NULL;
+
     if (lk.isRoot)
     {
+        if (wantWrite || (flags & (FAT_O_TRUNC | FAT_O_CREAT | FAT_O_APPEND)))
+            return NULL;
         FAT_FileData* root = &g_FatDriver->OpenedFiles[0];
         if (root->RefCount == 0)
         {
             root->Public.Position = 0;
             root->CurrentCluster = root->FirstCluster;
             root->CurrentSectorInCluster = 0;
-            {
-                uint32_t rootLba = (g_FatDriver->FatType == 32)
-                                       ? fat_cluster_to_lba(root->CurrentCluster)
-                                       : g_FatDriver->RootDirLba;
-                fat_read_sectors(rootLba, 1, root->Buffer);
-                root->BufferedLba = rootLba;
-            }
+            uint32_t rootLba = (g_FatDriver->FatType == 32)
+                                   ? fat_cluster_to_lba(root->CurrentCluster)
+                                   : g_FatDriver->RootDirLba;
+            if (!fat_read_sectors(rootLba, 1, root->Buffer))
+                return NULL;
+            root->BufferedLba = rootLba;
         }
         root->RefCount++;
         return &root->Public;
     }
 
-    if (isDir && wantWrite)
+    if (isDir && (wantWrite || (flags & (FAT_O_TRUNC | FAT_O_APPEND))))
         return NULL;
 
     int handle = fat_alloc_handle();
@@ -1715,7 +1743,13 @@ FAT_File* fat_open_ex(const char* path, int flags)
     fd->Append = (flags & FAT_O_APPEND) ? true : false;
     fd->Opened = true;
     fd->RefCount = 1;
-    fat_memcpy(fd->Path, path, fat_strlen(path) < FAT_MAX_PATH ? fat_strlen(path) : FAT_MAX_PATH - 1);
+    {
+        size_t plen = fat_strlen(path);
+        if (plen >= FAT_MAX_PATH)
+            plen = FAT_MAX_PATH - 1;
+        fat_memcpy(fd->Path, path, plen);
+        fd->Path[plen] = '\0';
+    }
 
     if ((flags & FAT_O_TRUNC) && wantWrite && !isDir)
     {
@@ -1723,6 +1757,10 @@ FAT_File* fat_open_ex(const char* path, int flags)
         fat_free_chain(fc);
         fd->FirstCluster = 0;
         fd->Public.Size = 0;
+        fd->Public.Position = 0;
+        fd->CurrentCluster = 0;
+        fd->CurrentSectorInCluster = 0;
+        fd->BufferedLba = 0xFFFFFFFF;
         fat_flush_entry(fd);
     }
 
@@ -1731,12 +1769,15 @@ FAT_File* fat_open_ex(const char* path, int flags)
 
     if (fd->FirstCluster >= 2)
     {
-        if (!fat_read_sectors(fat_cluster_to_lba(fd->FirstCluster), 1, fd->Buffer))
+        uint32_t lba = fat_cluster_to_lba(fd->FirstCluster);
+        if (!fat_read_sectors(lba, 1, fd->Buffer))
         {
-            fd->Opened = false;
+            // Release the claimed slot fully so a failed open does not leak
+            // a handle or leave stale state for the next fat_alloc_handle().
+            fat_memset(fd, 0, sizeof(*fd));
             return NULL;
         }
-        fd->BufferedLba = fat_cluster_to_lba(fd->FirstCluster);
+        fd->BufferedLba = lba;
     }
 
     return &fd->Public;
@@ -1864,8 +1905,12 @@ uint32_t fat_read(FAT_File* file, uint32_t byteCount, void* dataOut)
 {
     if (g_FatDriver == NULL || file == NULL || dataOut == NULL)
         return 0;
+    if (file->Handle < 0 || file->Handle >= FAT_MAX_FILES)
+        return 0;
 
     FAT_FileData* fd = &g_FatDriver->OpenedFiles[file->Handle];
+    if (file->Handle != 0 && !fd->Opened)
+        return 0;
     uint8_t* out = (uint8_t*)dataOut;
     uint32_t done = 0;
 
@@ -1900,9 +1945,11 @@ uint32_t fat_write(FAT_File* file, uint32_t byteCount, const void* dataIn)
 {
     if (g_FatDriver == NULL || file == NULL || dataIn == NULL)
         return 0;
+    if (file->Handle <= 0 || file->Handle >= FAT_MAX_FILES)
+        return 0;
 
     FAT_FileData* fd = &g_FatDriver->OpenedFiles[file->Handle];
-    if (!fd->Writable || fd->Public.IsDirectory)
+    if (!fd->Opened || !fd->Writable || fd->Public.IsDirectory)
         return 0;
 
     if (fd->Append)
@@ -1932,6 +1979,7 @@ uint32_t fat_write(FAT_File* file, uint32_t byteCount, const void* dataIn)
 
     if (byteCount > 0xFFFFFFFFu - fd->Public.Position)
         return 0; // end position would wrap 32 bits
+    uint32_t oldSize = fd->Public.Size;
     uint32_t endByte = fd->Public.Position + byteCount;
     uint32_t neededClusters = (endByte + fat_cluster_bytes() - 1) / fat_cluster_bytes();
     if (fat_ensure_clusters(&fd->FirstCluster, neededClusters) != 0)
@@ -1958,6 +2006,17 @@ uint32_t fat_write(FAT_File* file, uint32_t byteCount, const void* dataIn)
         fd->Public.Position += take;
     }
 
+    if (done < byteCount)
+    {
+        // Partial write: release clusters pre-allocated by fat_ensure_clusters
+        // beyond what was actually persisted, keeping the chain consistent
+        // with the file's pre-existing size.
+        uint32_t keep = fd->Public.Position;
+        if (keep < oldSize)
+            keep = oldSize;
+        fat_truncate_chain(&fd->FirstCluster, keep);
+    }
+
     if (fd->Public.Position > fd->Public.Size)
         fd->Public.Size = fd->Public.Position;
 
@@ -1968,8 +2027,12 @@ int fat_seek(FAT_File* file, int32_t offset, int whence)
 {
     if (g_FatDriver == NULL || file == NULL)
         return -1;
+    if (file->Handle < 0 || file->Handle >= FAT_MAX_FILES)
+        return -1;
 
     FAT_FileData* fd = &g_FatDriver->OpenedFiles[file->Handle];
+    if (file->Handle != 0 && !fd->Opened)
+        return -1;
     int64_t base;
     if (whence == 0)
         base = 0;
@@ -1991,9 +2054,11 @@ int fat_truncate_file(FAT_File* file, uint32_t newSize)
 {
     if (g_FatDriver == NULL || file == NULL)
         return -1;
+    if (file->Handle <= 0 || file->Handle >= FAT_MAX_FILES)
+        return -1;
 
     FAT_FileData* fd = &g_FatDriver->OpenedFiles[file->Handle];
-    if (!fd->Writable || fd->Public.IsDirectory)
+    if (!fd->Opened || !fd->Writable || fd->Public.IsDirectory)
         return -1;
 
     if (newSize > fd->Public.Size)

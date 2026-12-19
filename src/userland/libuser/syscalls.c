@@ -108,14 +108,16 @@ int write_raw(int fd, const void* buf, size_t count)
 
 int mouse_read(SyscallMouseEvent* out)
 {
-    return syscall1(SYS_MOUSE, (int)(uintptr_t)out);
+    if (!out)
+        return -1;
+    return wrap_err(syscall1(SYS_MOUSE, (int)(uintptr_t)out));
 }
 
 int present_frame(const SyscallFrame* frame)
 {
     if (!frame)
         return -1;
-    return syscall1(SYS_PRESENT_FRAME, (int)(uintptr_t)frame);
+    return wrap_err(syscall1(SYS_PRESENT_FRAME, (int)(uintptr_t)frame));
 }
 
 int terminal_session(int master_write_fd, int master_read_fd, unsigned short cols, unsigned short rows)
@@ -125,14 +127,14 @@ int terminal_session(int master_write_fd, int master_read_fd, unsigned short col
     req.master_read_fd = master_read_fd;
     req.cols = cols;
     req.rows = rows;
-    return syscall1(SYS_TERMINAL_SESSION, (int)(uintptr_t)&req);
+    return wrap_err(syscall1(SYS_TERMINAL_SESSION, (int)(uintptr_t)&req));
 }
 
 int fb_info(SyscallFbInfo* out)
 {
     if (!out)
         return -1;
-    return syscall1(SYS_FB_INFO, (int)(uintptr_t)out);
+    return wrap_err(syscall1(SYS_FB_INFO, (int)(uintptr_t)out));
 }
 
 int fb_enable(int mode)
@@ -144,21 +146,21 @@ int fb_blit(const SyscallFbBlit* blit)
 {
     if (!blit)
         return -1;
-    return syscall1(SYS_FB_BLIT, (int)(uintptr_t)blit);
+    return wrap_err(syscall1(SYS_FB_BLIT, (int)(uintptr_t)blit));
 }
 
 int fb_text(const SyscallFbText* text)
 {
     if (!text)
         return -1;
-    return syscall1(SYS_FB_TEXT, (int)(uintptr_t)text);
+    return wrap_err(syscall1(SYS_FB_TEXT, (int)(uintptr_t)text));
 }
 
 int input_next(InputEvent* out)
 {
     if (!out)
         return -1;
-    return syscall1(SYS_INPUT_NEXT, (int)(uintptr_t)out);
+    return wrap_err(syscall1(SYS_INPUT_NEXT, (int)(uintptr_t)out));
 }
 
 void yield(void)
@@ -223,13 +225,68 @@ int execve(const char* path, char* const argv[], char* const envp[])
         envp = default_envp;
     }
 
-    return syscall3(SYS_EXEC, (int)(uintptr_t)path,
-                    (int)(uintptr_t)argv, (int)(uintptr_t)envp);
+    return wrap_err(syscall3(SYS_EXEC, (int)(uintptr_t)path,
+                    (int)(uintptr_t)argv, (int)(uintptr_t)envp));
 }
 
 int exec(const char* path)
 {
     return execve(path, NULL, NULL);
+}
+
+// execvp: search $PATH (empty components mean the current directory, matching
+// the shell's spawn_external), trying the ".elf" suffix before the bare name
+// because that is how programs are stored on the RazOS image.
+int execvp(const char* file, char* const argv[])
+{
+    if (!file || !*file)
+    {
+        errno = ENOENT;
+        return -1;
+    }
+    if (strchr(file, '/'))
+        return execve(file, argv, environ);
+
+    const char* path = getenv("PATH");
+    if (!path || !*path)
+        path = "/bin";
+    char buf[256];
+    const char* p = path;
+    while (1)
+    {
+        const char* colon = strchr(p, ':');
+        size_t len = colon ? (size_t)(colon - p) : strlen(p);
+        const char* suffixes[2] = { ".elf", "" };
+        for (int s = 0; s < 2; s++)
+        {
+            size_t pos = 0;
+            if (len == 0)
+            {
+                // Empty PATH component: use the bare name (current directory).
+            }
+            else
+            {
+                if (len + 2 >= sizeof(buf))
+                    continue;
+                memcpy(buf, p, len);
+                buf[len] = '/';
+                pos = len + 1;
+            }
+            size_t flen = strlen(file);
+            size_t slen = strlen(suffixes[s]);
+            if (pos + flen + slen + 1 <= sizeof(buf))
+            {
+                memcpy(buf + pos, file, flen);
+                memcpy(buf + pos + flen, suffixes[s], slen + 1);
+                execve(buf, argv, environ); // returns only on failure
+            }
+        }
+        if (!colon)
+            break;
+        p = colon + 1;
+    }
+    errno = ENOENT;
+    return -1;
 }
 
 int spawn(const char* path, char* const argv[], char* const envp[])
@@ -249,14 +306,14 @@ int spawn(const char* path, char* const argv[], char* const envp[])
         envp = default_envp;
     }
 
-    return syscall3(SYS_SPAWN, (int)(uintptr_t)path,
-                    (int)(uintptr_t)argv, (int)(uintptr_t)envp);
+    return wrap_err(syscall3(SYS_SPAWN, (int)(uintptr_t)path,
+                    (int)(uintptr_t)argv, (int)(uintptr_t)envp));
 }
 
 int waitpid(int pid, int* status, int options)
 {
-    return syscall3(SYS_WAITPID, pid,
-                    (int)(uintptr_t)status, options);
+    return wrap_err(syscall3(SYS_WAITPID, pid,
+                    (int)(uintptr_t)status, options));
 }
 
 int wait(int* status)
@@ -276,7 +333,7 @@ void sleep_ticks(uint32_t ticks)
 
 int readdir(const char* path, unsigned int index, SyscallDirent* out)
 {
-    return syscall3(SYS_READDIR, (int)(uintptr_t)path, (int)index, (int)(uintptr_t)out);
+    return wrap_err(syscall3(SYS_READDIR, (int)(uintptr_t)path, (int)index, (int)(uintptr_t)out));
 }
 
 int meminfo(unsigned int* totalFrames, unsigned int* freeFrames)
@@ -341,7 +398,7 @@ int opendir(const char* path)
 
 int readdir_fd(int fd, SyscallDirent* out)
 {
-    return syscall2(SYS_FDREADDIR, fd, (int)(uintptr_t)out);
+    return wrap_err(syscall2(SYS_FDREADDIR, fd, (int)(uintptr_t)out));
 }
 
 int getppid(void)
@@ -351,12 +408,12 @@ int getppid(void)
 
 int kill(int pid, int status)
 {
-    return syscall2(SYS_KILL, pid, status);
+    return wrap_err(syscall2(SYS_KILL, pid, status));
 }
 
 int ps(SyscallProcInfo* out, int max)
 {
-    return syscall2(SYS_PS, (int)(uintptr_t)out, max);
+    return wrap_err(syscall2(SYS_PS, (int)(uintptr_t)out, max));
 }
 
 int ioctl(int fd, unsigned long request, void* arg)

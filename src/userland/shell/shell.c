@@ -72,7 +72,7 @@ static const Command g_Commands[] = {
     {"help",   cmd_help,   "Show this help message"},
     {"clear",  cmd_clear,  "Clear the screen"},
     {"echo",   cmd_echo,   "Print arguments to stdout (echo [-n] ...)"},
-    {"ls",     cmd_ls,     "List directory (default: .)"},
+    {"ls",     cmd_ls,     "List directory (default: .); shows file size for files, dir indicator for dirs"},
     {"cat",    cmd_cat,    "Print a file to the screen"},
     {"run",    cmd_run,    "Run an ELF program (e.g. run /bin/hello.elf)"},
     {"mem",    cmd_mem,    "Show physical memory usage"},
@@ -103,6 +103,8 @@ static const Command g_Commands[] = {
 static const int g_CommandCount = sizeof(g_Commands) / sizeof(g_Commands[0]);
 
 static int g_LastStatus = 0;
+static int g_ExitRequested = 0;  // set by `exit`; consumed by the main loop
+static int g_ExitCode = 0;
 static char g_PrevDir[128] = "/";
 
 // --- environment ---
@@ -188,10 +190,12 @@ typedef struct {
     int npids;
     int done;
     int status;
+    int id;             // stable job id; does not shift when other jobs are reaped
 } BgJob;
 
 static BgJob g_Jobs[8];
 static int g_JobCount = 0;
+static int g_NextJobId = 1;
 
 static void jobs_remove(int idx) {
     for (int i = idx; i + 1 < g_JobCount; i++)
@@ -202,7 +206,9 @@ static void jobs_remove(int idx) {
 static int jobs_find(const char* spec) {
     if (spec[0] == '%') {
         int n = atoi(spec + 1);
-        if (n >= 1 && n <= g_JobCount) return n - 1;
+        // Match by stable job id, not array index (which shifts on removal).
+        for (int i = 0; i < g_JobCount; i++)
+            if (g_Jobs[i].id == n) return i;
         return -1;
     }
     int pid = atoi(spec);
@@ -219,7 +225,7 @@ static void cmd_jobs(int argc, char** argv) {
         return;
     }
     for (int i = 0; i < g_JobCount; i++) {
-        printf("[%d] %s pid=%d", i + 1, g_Jobs[i].done ? "Done" : "Running",
+        printf("[%d] %s pid=%d", g_Jobs[i].id, g_Jobs[i].done ? "Done" : "Running",
                g_Jobs[i].npids > 0 ? g_Jobs[i].pids[0] : -1);
         if (g_Jobs[i].done)
             printf(" status=%d", g_Jobs[i].status);
@@ -244,14 +250,16 @@ static void cmd_fg(int argc, char** argv) {
     int idx = -1;
     if (argc >= 2) idx = jobs_find(argv[1]);
     else {
+        // Pick the most recent running job; never fall back to a done job.
         for (int i = g_JobCount - 1; i >= 0; i--) {
             if (!g_Jobs[i].done) { idx = i; break; }
         }
-        if (idx < 0 && g_JobCount > 0) idx = g_JobCount - 1;
     }
     if (idx < 0) { puts("fg: no such job"); return; }
     int pid0 = g_Jobs[idx].npids > 0 ? g_Jobs[idx].pids[0] : -1;
-    printf("[%d] fg pid %d\n", idx + 1, pid0);
+    printf("[%d] fg pid %d\n", g_Jobs[idx].id, pid0);
+    // Send SIGCONT to resume a stopped job, then wait for it to exit.
+    kill(pid0, SIGCONT);
     int status = jobs_wait_one(idx);
     jobs_remove(idx);
     g_LastStatus = status;
@@ -393,9 +401,11 @@ static void cmd_ls(int argc, char** argv) {
     const char* path = (argc >= 2) ? argv[1] : ".";
     SyscallStat st;
     if (stat(path, &st) == 0 && !st.isDir) {
+        // Simple file: show size and name
         printf("  %u %s\n", st.size, path);
         return;
     }
+    // Path is a directory or stat failed: list entries
     SyscallDirent ent;
     unsigned int index = 0;
     int found = 0;
@@ -406,10 +416,11 @@ static void cmd_ls(int argc, char** argv) {
             printf("ls: cannot read '%s'\n", path);
             return;
         }
+        // Show entry name with type indicator
         if (ent.isDir)
             printf("  <DIR>  %s\n", ent.name);
         else
-            printf("  %u %s\n", ent.size, ent.name);
+            printf("  %5u %s\n", ent.size, ent.name);
         found++;
         index++;
         if (index > 256) break;
@@ -608,6 +619,7 @@ static void cmd_sh(int argc, char** argv) {
         while (len > 0 && (line[len-1] == '\n' || line[len-1] == '\r')) line[--len] = '\0';
         if (len == 0) continue;
         last = run_line(line);
+        if (g_ExitRequested) break;
     }
     fclose(f);
     g_LastStatus = last;
@@ -616,7 +628,10 @@ static void cmd_sh(int argc, char** argv) {
 static void cmd_exit(int argc, char** argv) {
     int code = g_LastStatus;
     if (argc >= 2) code = atoi(argv[1]);
-    exit(code);
+    // Defer termination to the main loop so `exit` in an `&&`/`||` list only
+    // stops the remaining pipelines instead of killing the shell mid-line.
+    g_ExitCode = code;
+    g_ExitRequested = 1;
 }
 
 // --- tokenizer ---
@@ -788,17 +803,18 @@ static int spawn_external(char** argv) {
     while (1) {
         const char* colon = strchr(p, ':');
         int dirLen = colon ? (int)(colon - p) : (int)strlen(p);
-        if (dirLen == 0) dirLen = 1;
         const char* suffixes[2] = { ".elf", "" };
         for (int s = 0; s < 2; s++) {
             char cand[128];
             int o = 0;
-            if (dirLen == 1 && p[0] == '\0') {
+            if (dirLen == 0) {
+                // Empty PATH component (leading, middle or trailing ':')
+                // means the current directory: use the bare name.
                 int i = 0;
                 while (name[i] && o < 127) cand[o++] = name[i++];
             } else {
                 for (int k = 0; k < dirLen && o < 127; k++) cand[o++] = p[k];
-                if (o < 127 && (o == 0 || cand[o-1] != '/')) cand[o++] = '/';
+                if (o < 127 && cand[o-1] != '/') cand[o++] = '/';
                 for (int k = 0; name[k] && o < 127; k++) cand[o++] = name[k];
             }
             for (int k = 0; suffixes[s][k] && o < 127; k++) cand[o++] = suffixes[s][k];
@@ -936,10 +952,11 @@ static int run_pipeline(Pipeline* pl) {
             if (g_JobCount < 8) {
                 BgJob* job = &g_Jobs[g_JobCount++];
                 memset(job, 0, sizeof(*job));
+                job->id = g_NextJobId++;
                 job->npids = npids;
                 for (int i = 0; i < npids; i++)
                     job->pids[i] = pids[i];
-                printf("[%d] %d\n", g_JobCount, pids[0]);
+                printf("[%d] %d\n", job->id, pids[0]);
             } else {
                 printf("[shell] background pid %d\n", pids[0]);
             }
@@ -968,6 +985,7 @@ static int run_line(const char* line) {
     Pipeline pipes[MAX_PIPES];
     int npipes = 0;
     int overflow = 0; // pipeline/stage capacity exhausted: refuse to run
+    int syntax_error = 0;
     Pipeline* cur = &pipes[0];
     memset(cur, 0, sizeof(*cur));
     cur->connector = 0;
@@ -1010,10 +1028,12 @@ static int run_line(const char* line) {
         if (t->isOp && (strcmp(t->text, ">") == 0 || strcmp(t->text, ">>") == 0)) {
             st->append = (strcmp(t->text, ">>") == 0);
             if (i + 1 < ntok && !toks[i+1].isOp) st->outPath = toks[++i].text;
+            else { puts("shell: syntax error: missing redirection operand"); syntax_error = 1; }
             continue;
         }
         if (t->isOp && strcmp(t->text, "<") == 0) {
             if (i + 1 < ntok && !toks[i+1].isOp) st->inPath = toks[++i].text;
+            else { puts("shell: syntax error: missing redirection operand"); syntax_error = 1; }
             continue;
         }
         if (!overflow && st->argc < MAX_ARGS) {
@@ -1029,12 +1049,18 @@ static int run_line(const char* line) {
         g_LastStatus = 2;
         return 2;
     }
+    if (syntax_error)
+    {
+        g_LastStatus = 2;
+        return 2;
+    }
 
     int status = g_LastStatus;
     for (int p = 0; p <= npipes; p++) {
         Pipeline* pl = &pipes[p];
         if (pl->stages[0].argc == 0 && !pl->stages[0].outPath && !pl->stages[0].inPath)
             continue;
+        if (g_ExitRequested) break;
         if (pl->connector == 1 && status != 0) continue;
         if (pl->connector == 2 && status == 0) continue;
         status = run_pipeline(pl);
@@ -1276,6 +1302,7 @@ int main(int argc, char** argv, char** envp) {
     }
 
     for (;;) {
+        if (g_ExitRequested) break;
         shell_set_termios_flags(0);
         reap_background();
         char prompt[160];
@@ -1292,5 +1319,5 @@ int main(int argc, char** argv, char** envp) {
             continue;
         run_line(input);
     }
-    return g_LastStatus;
+    return g_ExitRequested ? g_ExitCode : g_LastStatus;
 }

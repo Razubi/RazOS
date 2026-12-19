@@ -107,8 +107,10 @@ UserProgram userland_load_program(void)
         log_err(MODULE, "Embedded user program is not an i386 ELF");
         return result;
     }
-    if (ehdr->e_phnum == 0 || ehdr->e_phoff > size ||
-        (uint32_t)ehdr->e_phnum > (size - ehdr->e_phoff) / sizeof(Elf32_Phdr))
+    if (ehdr->e_phentsize != sizeof(Elf32_Phdr) ||
+        ehdr->e_phnum == 0 || ehdr->e_phnum > 256 ||
+        ehdr->e_phoff > size ||
+        (uint64_t)ehdr->e_phnum * sizeof(Elf32_Phdr) > (uint64_t)(size - ehdr->e_phoff))
     {
         log_err(MODULE, "Embedded ELF has no valid program headers");
         return result;

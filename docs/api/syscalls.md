@@ -4,7 +4,7 @@
 
 - Interrupt vector: `0x80`
 - Syscall number: `EAX`
-- Arguments: `EBX`, `ECX`, `EDX`, `ESI`, `EDI`, `EBP` (arg1..arg6)
+- Arguments: `EBX`, `ECX`, `EDX` (arg1..arg3). The dispatcher currently extracts only three; no wrapper passes more.
 - Return value: `EAX` (negative = error)
 
 Source of truth:
@@ -39,7 +39,7 @@ Source of truth:
 | 12 | `SYS_READDIR` | `path, index, out` | 1/0/-1 | 1=entry, 0=end |
 | 13 | `SYS_MEMINFO` | `total_frames_ptr, free_frames_ptr` | 0 / -1 | PMM frame counts (4 KiB frames) |
 | 14 | `SYS_GETPPID` | - | ppid | Parent process id |
-| 15 | `SYS_KILL` | `pid, status` | 0 / -1 | Kills target task |
+| 15 | `SYS_KILL` | `pid, sig` | 0 / -1 | Sends signal `sig` (0 = existence check) |
 | 16 | `SYS_PS` | `out_array, max` | count / -1 | Process table snapshot |
 | 17 | `SYS_LSEEK` | `fd, offset, whence` | pos / -1 | `SEEK_SET/CUR/END` |
 | 18 | `SYS_STAT` | `path, out` | 0 / -1 | File metadata |

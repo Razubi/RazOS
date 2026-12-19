@@ -20,6 +20,10 @@ typedef enum
     PAGE_ACCESSED       = 0x020,
     PAGE_DIRTY          = 0x040,     // only meaningful in a page table entry
     PAGE_GLOBAL         = 0x100,     // requires CR4.PGE
+    // Software-only flag (bit 9, ignored by hardware): marks MMIO mappings
+    // such as the VBE linear framebuffer. These frames are NOT PMM-owned and
+    // must not be freed on address-space teardown or range unmap.
+    PAGE_MMIO           = 0x200,
 } PAGE_FLAGS;
 
 // Build the initial identity map and enable paging.

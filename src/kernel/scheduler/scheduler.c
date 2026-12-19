@@ -1129,7 +1129,9 @@ int Scheduler_SendSignal(int pid, int sig)
         // Default STOP/TSTP: stop, do not kill.
         if (sig == SIGSTOP || sig == SIGTSTP)
         {
-            int self = (t == &g_Tasks[g_CurrentTaskIndex]);
+            // Signals may originate outside a task context (timer/early boot),
+            // in which case g_CurrentTaskIndex is -1; never index the array.
+            int self = (g_CurrentTaskIndex >= 0 && t == &g_Tasks[g_CurrentTaskIndex]);
             t->state = TASK_STATE_STOPPED;
             t->sleepUntil = 0;
             if (self)

@@ -478,35 +478,9 @@ int remove(const char* path)
     return unlink(path);
 }
 
-int execvp(const char* file, char* const argv[])
-{
-    extern char** environ;
-    if (!file || !*file)
-        return -1;
-    if (strchr(file, '/'))
-        return execve(file, argv, environ);
-
-    const char* path = getenv("PATH");
-    if (!path || !*path)
-        path = "/bin:/usr/bin";
-    char buf[256];
-    while (*path)
-    {
-        const char* colon = strchr(path, ':');
-        size_t len = colon ? (size_t)(colon - path) : strlen(path);
-        if (len + strlen(file) + 2 < sizeof(buf))
-        {
-            memcpy(buf, path, len);
-            buf[len] = '/';
-            strcpy(buf + len + 1, file);
-            execve(buf, argv, environ); // returns only on failure
-        }
-        if (!colon)
-            break;
-        path = colon + 1;
-    }
-    return -1;
-}
+// execvp is provided by libuser (src/userland/libuser/syscalls.c), which is
+// linked into both this binary and the runtime libc.a. Defining it here too
+// would create a duplicate symbol.
 
 // ---- qsort ------------------------------------------------------------------
 

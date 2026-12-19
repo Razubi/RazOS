@@ -194,7 +194,9 @@ static int fb_map_lfb_range_to(uint32_t pageDirectoryPhys, int useCurrentDir)
     if (end < g_LfbPhys)
         return -1;
     uint32_t size = (end - virtStart + PAGE_SIZE - 1) & PAGE_MASK;
-    uint32_t flags = PAGE_PRESENT | PAGE_WRITABLE;
+    // PAGE_MMIO is a software flag: it prevents address-space teardown from
+    // treating the device's frames as PMM-owned RAM and freeing them.
+    uint32_t flags = PAGE_PRESENT | PAGE_WRITABLE | PAGE_MMIO;
 
     if (useCurrentDir)
         return paging_map_range(virtStart, virtStart, size, flags);

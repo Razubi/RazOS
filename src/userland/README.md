@@ -39,12 +39,13 @@ Everything else is launched from the shell by name
 
 `libuser.a` provides the syscall wrappers (`unistd.h`: read/write/open/
 close/lseek/stat/fstat/getcwd/chdir/unlink/mkdir/rmdir/rename/truncate/
-dup/dup2/pipe/spawn/execve/waitpid/kill/ps/...), a tiny stdio
+dup/dup2/pipe/spawn/execve/execvp/waitpid/kill/ps/...), a tiny stdio
 (`stdio.h`: `printf` family to stdout, unbuffered `FILE*` via
 `fopen/fread/fwrite/fgets/fprintf/snprintf`), `string.h`, `stdlib.h`
 (including a heap `malloc` grown via `sbrk`/`SYS_BRK`; `mmap` is not
-provided), `errno.h` (`errno`, `strerror`, `perror`; most wrappers set
-`errno = EIO` on failure for now), `time.h` (tick-based `time`/`clock`/
+provided), `errno.h` (`errno`, `strerror`, `perror`; `wrap_err` maps the kernel's
+negative errno into `errno` for the wrappers that use it; a few pure queries
+such as `getpid` always succeed), `time.h` (tick-based `time`/`clock`/
 `sleep`/`usleep`), and `fcntl.h` (open flags). Programs define
 `int main(int argc, char** argv, char** envp)`; `crt0` exits with
 `main`’s return value.

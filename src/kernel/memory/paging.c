@@ -184,6 +184,10 @@ void paging_destroy_address_space(uint32_t pageDirectoryPhys)
         {
             if (table[pte] & PAGE_PRESENT)
             {
+                // Never free MMIO frames (e.g. the linear framebuffer): they
+                // are device memory, not PMM-owned RAM.
+                if (table[pte] & PAGE_MMIO)
+                    continue;
                 uint32_t frame = table[pte] & PAGE_MASK;
                 // Don't free frames in the low reserved/kernel range.
                 if (frame >= 16 * 1024 * 1024)
@@ -221,10 +225,14 @@ void paging_unmap_range_to(uint32_t pageDirectoryPhys, uint32_t virt, uint32_t s
         uint32_t* pte = &table[(va >> 12) & 0x3FF];
         if (*pte & PAGE_PRESENT)
         {
-            uint32_t frame = *pte & PAGE_MASK;
-            // Only free PMM-managed frames (above reserved low kernel range).
-            if (frame >= 16 * 1024 * 1024)
-                pmm_free_frame(frame);
+            // MMIO frames are not PMM-owned; unmap without freeing.
+            if (!(*pte & PAGE_MMIO))
+            {
+                uint32_t frame = *pte & PAGE_MASK;
+                // Only free PMM-managed frames (above reserved low kernel range).
+                if (frame >= 16 * 1024 * 1024)
+                    pmm_free_frame(frame);
+            }
             *pte = 0;
             __asm__ volatile("invlpg (%0)" :: "r"(va) : "memory");
         }

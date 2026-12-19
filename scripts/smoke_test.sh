@@ -156,6 +156,16 @@ KEYMAP = {
     ':': 'shift-semicolon',
     '=': 'equal',
     '\n': 'ret',
+    # Shell operators (US layout): exercise pipelines and redirection.
+    '|': 'shift-backslash',
+    '>': 'shift-dot',
+    '<': 'shift-comma',
+    ';': 'semicolon',
+    '&': 'shift-7',
+    "'": 'apostrophe',
+    '"': 'shift-apostrophe',
+    '\\': 'backslash',
+    '\t': 'tab',
 }
 
 def send_keys(text):
@@ -265,6 +275,19 @@ if boot_ok:
         save_vga(lines)
 
     test('run /bin/date.elf spawns and produces output', run_program)
+
+    # Shell language features (operators now mapped in KEYMAP above).
+    test('pipeline echo | cat',
+         lambda: run_command('echo PIPEMARK | cat', ['PIPEMARK'], label='pipeline echo | cat'))
+
+    def redirection():
+        run_command('echo REDIRMARK > /redirtest.txt', '$', label='write > /redirtest.txt')
+        run_command('cat /redirtest.txt', ['REDIRMARK'], label='cat redirected file')
+    test('redirection > and cat', redirection)
+
+    def sequencing():
+        run_command('echo SEQA; echo SEQB', ['SEQA', 'SEQB'], label='sequencing with ;')
+    test('sequencing with ;', sequencing)
 else:
     print('SKIP: interactive tests because boot failed')
 

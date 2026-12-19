@@ -40,9 +40,11 @@ Built-ins (current):
 
 Shell language: quotes + backslash escapes; `$VAR`, `${VAR}`, `$?` expansion;
 pipelines `|`; redirection `>`, `>>`, `<`; sequencing `;`, `&&`, `||`; trailing
-`&` backgrounds; `PATH` (default `/bin`) search. `Up/Down` (or wheel) walk
-history at the prompt; Tab completes; Ctrl+U/Ctrl+K/Ctrl+A/Ctrl+E, Ctrl+L,
-Ctrl+C.
+`&` backgrounds; `PATH` (default `/bin`) search. `Up/Down` walk history at
+the prompt. The shell also parses wheel keys for history, but in GUI mode the
+GUI is the sole wheel consumer (wheel scrolls the terminal viewport), so wheel
+history is only available when the shell runs on the raw console. Tab completes;
+Ctrl+U/Ctrl+K/Ctrl+A/Ctrl+E, Ctrl+L, Ctrl+C.
 
 Notes:
 - Command behavior depends on VFS/FAT availability.

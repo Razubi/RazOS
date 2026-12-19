@@ -53,19 +53,20 @@ static int user_cstr_ok(const char* s, uint32_t maxLen)
     uint32_t start = (uint32_t)(uintptr_t)s;
     if (start < USER_ADDR_BASE || start >= USER_ADDR_LIMIT) return 0;
     const volatile char* vs = (const volatile char*)s;
+    uint32_t prevHook = g_user_copy_recovery_eip;
     g_user_copy_fault_addr = 0;
     g_user_copy_recovery_eip = (uint32_t)&&fault;
     // bounded scan
     for (uint32_t i = 0; i < maxLen; i++)
     {
         uint32_t addr = start + i;
-        if (addr < start || addr < USER_ADDR_BASE || addr >= USER_ADDR_LIMIT) { g_user_copy_recovery_eip = 0; return 0; }
-        if (vs[i] == '\0') { g_user_copy_recovery_eip = 0; return 1; }
+        if (addr < start || addr < USER_ADDR_BASE || addr >= USER_ADDR_LIMIT) { g_user_copy_recovery_eip = prevHook; return 0; }
+        if (vs[i] == '\0') { g_user_copy_recovery_eip = prevHook; return 1; }
     }
-    g_user_copy_recovery_eip = 0;
+    g_user_copy_recovery_eip = prevHook;
     return 0; // not terminated within limit
 fault:
-    g_user_copy_recovery_eip = 0;
+    g_user_copy_recovery_eip = prevHook;
     return 0;
 }
 
@@ -76,6 +77,7 @@ static int user_probe_read(const void* ptr, uint32_t len)
     if (len == 0) return 1;
     if (!user_range_ok(ptr, len)) return 0;
     const volatile uint8_t* p = (const volatile uint8_t*)ptr;
+    uint32_t prevHook = g_user_copy_recovery_eip;
     g_user_copy_fault_addr = 0;
     g_user_copy_recovery_eip = (uint32_t)&&fault;
     for (uint32_t i = 0; i < len; i += 4096)
@@ -83,10 +85,10 @@ static int user_probe_read(const void* ptr, uint32_t len)
         (void)p[i];
     }
     (void)p[len - 1];
-    g_user_copy_recovery_eip = 0;
+    g_user_copy_recovery_eip = prevHook;
     return 1;
 fault:
-    g_user_copy_recovery_eip = 0;
+    g_user_copy_recovery_eip = prevHook;
     return 0;
 }
 
@@ -95,6 +97,7 @@ static int user_probe_write(void* ptr, uint32_t len)
     if (len == 0) return 1;
     if (!user_range_ok(ptr, len)) return 0;
     volatile uint8_t* p = (volatile uint8_t*)ptr;
+    uint32_t prevHook = g_user_copy_recovery_eip;
     g_user_copy_fault_addr = 0;
     g_user_copy_recovery_eip = (uint32_t)&&fault;
     for (uint32_t i = 0; i < len; i += 4096)
@@ -106,10 +109,10 @@ static int user_probe_write(void* ptr, uint32_t len)
         uint8_t v = p[len - 1];
         p[len - 1] = v;
     }
-    g_user_copy_recovery_eip = 0;
+    g_user_copy_recovery_eip = prevHook;
     return 1;
 fault:
-    g_user_copy_recovery_eip = 0;
+    g_user_copy_recovery_eip = prevHook;
     return 0;
 }
 
@@ -120,14 +123,15 @@ int copy_from_user(void* dst, const void* user_src, uint32_t len)
     if (!user_range_ok(user_src, len)) return -1;
     volatile uint8_t* d = (volatile uint8_t*)dst;
     const volatile uint8_t* s = (const volatile uint8_t*)user_src;
+    uint32_t prevHook = g_user_copy_recovery_eip;
     g_user_copy_fault_addr = 0;
     g_user_copy_recovery_eip = (uint32_t)&&fault;
     for (uint32_t i = 0; i < len; i++)
         d[i] = s[i];
-    g_user_copy_recovery_eip = 0;
+    g_user_copy_recovery_eip = prevHook;
     return 0;
 fault:
-    g_user_copy_recovery_eip = 0;
+    g_user_copy_recovery_eip = prevHook;
     return -1;
 }
 
@@ -138,14 +142,15 @@ int copy_to_user(void* user_dst, const void* src, uint32_t len)
     if (!user_range_ok(user_dst, len)) return -1;
     volatile uint8_t* d = (volatile uint8_t*)user_dst;
     const volatile uint8_t* s = (const volatile uint8_t*)src;
+    uint32_t prevHook = g_user_copy_recovery_eip;
     g_user_copy_fault_addr = 0;
     g_user_copy_recovery_eip = (uint32_t)&&fault;
     for (uint32_t i = 0; i < len; i++)
         d[i] = s[i];
-    g_user_copy_recovery_eip = 0;
+    g_user_copy_recovery_eip = prevHook;
     return 0;
 fault:
-    g_user_copy_recovery_eip = 0;
+    g_user_copy_recovery_eip = prevHook;
     return -1;
 }
 
@@ -158,21 +163,22 @@ static int copy_user_string(char* dst, const char* user_src, uint32_t dstSize)
     uint32_t start = (uint32_t)(uintptr_t)user_src;
     if (start < USER_ADDR_BASE || start >= USER_ADDR_LIMIT) return -1;
     const volatile char* s = (const volatile char*)user_src;
+    uint32_t prevHook = g_user_copy_recovery_eip;
     g_user_copy_fault_addr = 0;
     g_user_copy_recovery_eip = (uint32_t)&&fault;
     for (uint32_t i = 0; i < dstSize; i++)
     {
         uint32_t addr = start + i;
-        if (addr < start || addr < USER_ADDR_BASE || addr >= USER_ADDR_LIMIT) { g_user_copy_recovery_eip = 0; return -1; }
+        if (addr < start || addr < USER_ADDR_BASE || addr >= USER_ADDR_LIMIT) { g_user_copy_recovery_eip = prevHook; return -1; }
         char c = s[i];
         dst[i] = c;
-        if (c == '\0') { g_user_copy_recovery_eip = 0; return 0; }
+        if (c == '\0') { g_user_copy_recovery_eip = prevHook; return 0; }
     }
-    g_user_copy_recovery_eip = 0;
+    g_user_copy_recovery_eip = prevHook;
     dst[dstSize - 1] = '\0';
     return -1; // not terminated within dstSize
 fault:
-    g_user_copy_recovery_eip = 0;
+    g_user_copy_recovery_eip = prevHook;
     return -1;
 }
 
@@ -534,6 +540,10 @@ void __attribute__((cdecl)) i686_Syscall_Handler(Registers* regs)
                     break;
                 }
                 uint32_t userEsp = Scheduler_PrepareUserStack(cur, kargv.ptrs, kenvp.ptrs);
+                // Exec replaces the process image: close inherited FAT handles,
+                // pipes and terminal ends. VFS_ResetProcessFds releases those
+                // entries and restores the standard device fds 0..4.
+                VFS_ResetProcessFds(cur);
                 Scheduler_ReplaceCurrentExWithStack((TaskEntry)(uintptr_t)entry, 0, dir, userEsp);
                 regs->eax = 0;
             }

@@ -6,7 +6,7 @@ already-built image at build/i686_debug/image.img (relative to the repo
 root, resolved from this script's location). Builds NOTHING.
 
 Usage:
-    regress_a01.py [all|wheel|drag|fb|usb]        (default: all)
+    regress_a01.py [all|wheel|drag|fb|usb|pty]    (default: all)
 
 Environment:
     QEMU       qemu-system-i386 binary (default: qemu-system-i386 from PATH)
@@ -21,6 +21,7 @@ Scenarios:
     fb     `fbtest` framebuffer screendump: size/non-black/navy checks,
            then a QMP mouse move changes the pixels (arrow moved).
     usb    -usb -device usb-mouse enumeration lines on debugcon.
+    pty    terminal-session plumbing via /bin/ptytest.elf.
 
 Prints PASS/FAIL per check plus a summary table; exit code is nonzero
 if any check failed. Stdlib only.
@@ -608,8 +609,8 @@ def _prompt_ready(lines):
 def boot_to_shell(vm, results, scen):
     """Wait for the GUI shell prompt; record a check. Returns lines/None.
 
-    The desktop now boots into the Manta file manager; if no prompt is
-    visible, dock-click the Terminal app (cells x=24..33, bottom row) via
+    The desktop boots with the Terminal window open and focused; if no
+    prompt is visible, dock-click the Terminal app (cells x=24..33, bottom row) via
     QMP relative motion (pointer starts at (40,12); fb scaling is
     16x32 px/cell) and wait again.
     """
@@ -729,10 +730,6 @@ def scenario_drag(results):
             top0 = viewport_top(lines)
             qmp = vm.connect_qmp()
 
-            # Ensure Terminal window is focused/front.
-            qmp.btn("left", True); time.sleep(0.1); qmp.btn("left", False)
-            time.sleep(0.3)
-
             # Reset pointer to (0,0) then move to absolute target.
             # Kernel fb mouse scale is 16 px/cell X, 32 px/cell Y.
             def move_to(tx, ty, cur):
@@ -767,8 +764,20 @@ def scenario_drag(results):
                 results.add(scen, "QMP rel-axis move to scrollbar", False, err)
                 return
 
-            # Terminal window: x=16,y=2,w=59,h=14 => scrollbar x=73, rows y=3..14.
-            err, cur = move_to(73, 9, cur)
+            # Terminal window (gui.c): x=12,y=2,w=67,h=18 => scrollbar x=77, rows y=3..17.
+            # Click window body first to ensure Terminal is focused/front.
+            err, cur = move_to(20, 6, cur)
+            if err is None:
+                err = qmp.btn("left", True)
+                if err is None:
+                    time.sleep(0.1)
+                    err = qmp.btn("left", False)
+            if err is not None:
+                results.add(scen, "QMP rel-axis move to scrollbar", False, err)
+                return
+            time.sleep(0.3)
+
+            err, cur = move_to(77, 10, cur)
             if err is not None:
                 results.add(scen, "QMP rel-axis move to scrollbar", False, err)
                 return
@@ -782,7 +791,7 @@ def scenario_drag(results):
             results.add(scen, "QMP left-button down (scrollbar grab)", True)
             time.sleep(0.2)
 
-            err, cur = move_to(73, 3, cur)
+            err, cur = move_to(77, 3, cur)
             if err is None:
                 time.sleep(0.2)
                 err = qmp.btn("left", False)

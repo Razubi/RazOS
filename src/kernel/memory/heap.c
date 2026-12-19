@@ -75,13 +75,15 @@ static int heap_grow(void)
     if (g_HeapEnd >= g_HeapMax)
         return -1;
 
-    // PAGE_USER to match the rest of the identity map: per-task user stacks
-    // are heap-allocated and must be writable from ring 3.
+    // Kernel heap is supervisor-only. User stacks are PMM frames mapped per
+    // task in the task page directory, not heap allocations, so PAGE_USER is
+    // neither needed nor safe here (it would let ring 3 reach kernel memory
+    // through the shared identity PDEs).
     // Map into the *kernel* directory: heap pages live in the shared identity
     // tables, and paging_map_range_to deliberately refuses to write shared
     // kernel PDEs from a user directory (the current PD during syscalls).
     if (paging_map_range_to(paging_get_kernel_directory(), g_HeapEnd, g_HeapEnd, PAGE_SIZE,
-                            PAGE_PRESENT | PAGE_WRITABLE | PAGE_USER) != 0)
+                            PAGE_PRESENT | PAGE_WRITABLE) != 0)
     {
         log_err(MODULE, "Failed to map heap page at 0x%x", g_HeapEnd);
         return -1;
