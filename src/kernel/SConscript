@@ -21,11 +21,11 @@ env.Append(
     ASFLAGS = [ '-I', env.Dir('.').srcnode(), '-f', 'elf' ]
 )
 
-asm_sources = [s for group in GlobRecursive(env, '*.asm')
-               for s in group if not str(s).endswith('userland/blob.asm')]
+asm_sources = [s for s in GlobRecursive(env, '*.asm')
+               if not str(s).endswith('userland/blob.asm')]
 sources = GlobRecursive(env, '*.c') + \
           GlobRecursive(env, '*.cpp') + \
-          [asm_sources]
+          asm_sources
 
 objects = env.Object(sources)
 obj_crti = PopFile(objects, 'crti.o', env.Dir('.').srcnode().path)

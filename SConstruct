@@ -1,14 +1,26 @@
 from pathlib import Path
+import os
+import shlex
 import subprocess
+import sys
 from SCons.Variables import *
 from SCons.Environment import *
 from SCons.Node import *
-from SCons.Script import Exit
+from SCons.Script import Decider, Exit, SetOption
 from build_scripts.phony_targets import PhonyTargets
 from build_scripts.utility import ParseSize, RemoveSuffix
 from build_scripts.nasm_scanner import RegisterNasmScanner
 
 RegisterNasmScanner()
+
+# Faster incremental builds: also use timestamps (not just content hashes) to
+# decide what changed, and cache the dependency graph between runs.
+Decider('MD5-timestamp')
+SetOption('implicit_cache', 1)
+
+# Default to one job per CPU unless -j/--jobs was given explicitly.
+if not any(a.startswith(('-j', '--jobs')) for a in sys.argv[1:]):
+    SetOption('num_jobs', os.cpu_count() or 1)
 
 #
 # ***  Windows: delegate the whole build to WSL ***
@@ -20,13 +32,10 @@ RegisterNasmScanner()
 # scripts/build_linux.sh (which rsyncs the tree to a Linux filesystem,
 # builds there and copies build/ back) and propagate its exit status.
 # Set RAZOS_NATIVE_BUILD=1 to opt out.
-import os as _os
-import sys as _sys
-import shlex as _shlex
 
-if _sys.platform == 'win32' and not _os.environ.get('RAZOS_NATIVE_BUILD'):
+if sys.platform == 'win32' and not os.environ.get('RAZOS_NATIVE_BUILD'):
     def _pick_wsl_distro():
-        explicit = _os.environ.get('RAZOS_WSL_DISTRO')
+        explicit = os.environ.get('RAZOS_WSL_DISTRO')
         if explicit:
             return explicit
         try:
@@ -55,9 +64,9 @@ if _sys.platform == 'win32' and not _os.environ.get('RAZOS_NATIVE_BUILD'):
         print('           ./scripts/build_linux.sh <scons args>')
         Exit(1)
 
-    _args = ' '.join(_shlex.quote(a) for a in _sys.argv[1:])
+    _args = ' '.join(shlex.quote(a) for a in sys.argv[1:])
     _cmd = 'cd "$(wslpath -a %s)" && ./scripts/build_linux.sh %s' % (
-        _shlex.quote(str(Path('.').resolve())), _args)
+        shlex.quote(str(Path('.').resolve())), _args)
     print('razos: delegating build to WSL (%s): build_linux.sh %s'
           % (_distro, _args))
     Exit(subprocess.run(['wsl', '-d', _distro, '--', 'bash', '-c', _cmd]).returncode)
@@ -80,7 +89,7 @@ VARS.AddVariables(
                  allowed_values=("floppy", "disk")),
 
     EnumVariable("imageFS",
-                 help="Type of image",
+                 help="Filesystem used on the disk image",
                  default="fat32",
                  allowed_values=("fat12", "fat16", "fat32", "ext2")),
 
@@ -97,16 +106,18 @@ VARS.Add("imageSize",
          converter=ParseSize)
 VARS.Add("toolchain", 
          help="Path to toolchain directory.",
-         default="toolchain")
+         default="../.toolchains")
+VARS.Add(BoolVariable("warnings",
+                      help="Enable compiler warnings (-Wall -Wextra)",
+                      default=False))
 
 #
 # ***  Host environment ***
 #
 
-import os as _os
-_env = dict(_os.environ)
+_env = dict(os.environ)
 _tmp = str(Path('.').resolve() / '.wsltmp')
-_os.makedirs(_tmp, exist_ok=True)
+os.makedirs(_tmp, exist_ok=True)
 _env['TMPDIR'] = _tmp
 _env['TMP'] = _tmp
 _env['TEMP'] = _tmp
@@ -128,6 +139,9 @@ if HOST_ENVIRONMENT['config'] == 'debug':
     HOST_ENVIRONMENT.Append(CCFLAGS = ['-O0'])
 else:
     HOST_ENVIRONMENT.Append(CCFLAGS = ['-O3'])
+
+if HOST_ENVIRONMENT['warnings']:
+    HOST_ENVIRONMENT.Append(CCFLAGS = ['-Wall', '-Wextra'])
 
 if HOST_ENVIRONMENT['imageType'] == 'floppy':
     HOST_ENVIRONMENT['imageFS'] = 'fat12'
@@ -233,8 +247,27 @@ PhonyTargets(HOST_ENVIRONMENT,
              run=['./scripts/run.sh', HOST_ENVIRONMENT['imageType'], image[0].path],
              debug=['./scripts/debug.sh', HOST_ENVIRONMENT['imageType'], image[0].path],
              bochs=['./scripts/bochs.sh', HOST_ENVIRONMENT['imageType'], image[0].path],
-             toolchain=['./scripts/setup_toolchain.sh', HOST_ENVIRONMENT['toolchain']])
+             toolchain=['./scripts/setup_toolchain.sh', HOST_ENVIRONMENT['toolchain']],
+             test=['./scripts/smoke_test.sh', image[0].path])
 
 Depends('run', image)
 Depends('debug', image)
 Depends('bochs', image)
+Depends('test', image)
+
+Help("""
+Targets:
+  (default)  Build the bootable disk image
+  run        Build and run in QEMU
+  debug      Build and run paused with a GDB stub
+  bochs      Build and run in Bochs
+  test       Build and run the shell smoke test
+  toolchain  Build the i686-elf cross toolchain
+  -c         Clean generated outputs
+
+Examples:
+  scons -j8                      build with 8 jobs (default: one per CPU)
+  scons config=release           optimized build
+  scons imageType=floppy         bootable 1.44 MB floppy image
+  scons warnings=1               enable -Wall -Wextra
+""")

@@ -26,6 +26,8 @@ def ParseSize(size: str):
 
 
 def GlobRecursive(env: Environment, pattern, node='.'):
+    """Returns a flat list of all matches for `pattern` under `node`,
+    recursing into subdirectories."""
     src = str(env.Dir(node).srcnode())
     cwd = str(env.Dir('.').srcnode())
 
@@ -34,12 +36,11 @@ def GlobRecursive(env: Environment, pattern, node='.'):
         for d in directories:
             dir_list.append(os.path.join(root, d))
 
-    globs = []
+    matches = []
     for d in dir_list:
-        glob = env.Glob(os.path.join(os.path.relpath(d, cwd), pattern))
-        globs.append(glob)
+        matches.extend(env.Glob(os.path.join(os.path.relpath(d, cwd), pattern)))
 
-    return globs
+    return matches
 
 
 def FindIndex(the_list, predicate):
