@@ -52,6 +52,11 @@ Defaults are in `build_scripts/config.py`.
 | `imageSize` | `250m` | e.g. `100m`, `250m`, `1g` (ignored for floppy) |
 | `toolchain` | `../.toolchains` | Directory containing `i686-elf/` |
 | `mountMethod` | `mountless` | `mountless` (mtools/mkfs, no root), `guestfs` (libguestfs), `mount` (sudo losetup/mount) |
+| `warnings` | `no` | `yes` adds `-Wall -Wextra` (there are existing warnings to clean up) |
+
+The build defaults to one job per CPU; pass `-jN` to override. Incremental
+builds use timestamp+content hashing (`Decider('MD5-timestamp')`) and an
+implicit dependency cache.
 
 ## SCons targets
 
@@ -61,7 +66,11 @@ Defaults are in `build_scripts/config.py`.
 | `scons run` | Build, then run the image in QEMU (`scripts/run.sh`) |
 | `scons debug` | Build, then run QEMU paused with a GDB stub (`scripts/debug.sh`) |
 | `scons bochs` | Build, then run in Bochs (`scripts/bochs.sh`) |
+| `scons test` | Build, then run the shell smoke test (`scripts/smoke_test.sh`) |
 | `scons toolchain` | Build the `i686-elf` cross toolchain |
+| `scons -c` | Clean generated outputs |
+
+`scons -h` lists the variables and targets.
 
 ## Outputs
 

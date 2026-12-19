@@ -112,13 +112,22 @@ Typical edit/build cycle:
 
 SCons rebuilds only what changed, but the disk image is regenerated when its
 contents change. Kernel and userland programs are rebuilt separately, so a
-libuser change relinks every user program that uses it.
+libuser change relinks every user program that uses it. Builds default to one
+job per CPU; pass `-jN` to change that.
+
+Run `scons warnings=1` to surface compiler warnings while you work. The tree
+still has existing warnings (that's why this is opt-in), so treat it as a
+cleanup helper rather than a hard gate.
 
 ## 6. Test
 
 There are no unit tests; the checks are booting the OS and driving it:
 
 ```bash
+# Built-in shortcut: builds the image, then runs the smoke test.
+scons test
+
+# Or run the test against an existing image:
 # Boot headless, drive the shell through the QEMU monitor, check banner,
 # builtins, filesystem commands and run /bin/date.elf. Default image.
 ./scripts/smoke_test.sh

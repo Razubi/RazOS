@@ -155,7 +155,7 @@ There are no unit tests. The expected verification is:
 
 | Change area | Minimum check |
 |---|---|
-| Kernel, boot, FS, libc | `./scripts/build_linux.sh` + `./scripts/smoke_test.sh` |
+| Kernel, boot, FS, libc | `./scripts/build_linux.sh` + `./scripts/smoke_test.sh` (or `scons test`) |
 | GUI, input, framebuffer, USB, terminal | Above + `python3 scripts/regress_a01.py all` |
 | Bootloader / image | `./scripts/run_vga_test.sh` + boot in QEMU |
 
