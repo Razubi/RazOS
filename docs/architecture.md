@@ -44,7 +44,7 @@ If FAT/disk init fails, the kernel still continues; userland and shell can run f
 - Allocates frames in the identity-mapped range.
 
 ### Virtual memory (paging)
-- Paging enabled with 32 MiB identity map (`memory/paging.c`).
+- Paging enabled with 64 MiB identity map (`memory/paging.c`).
 - Per-process page directories are created by cloning/sharing kernel PDEs for the identity-mapped region.
 - ELF segments are mapped into process address spaces using PMM-allocated frames.
 
@@ -53,8 +53,10 @@ If FAT/disk init fails, the kernel still continues; userland and shell can run f
 
 ### Current limitations
 - No full isolated VM design (identity-mapped shared model).
-- No guard pages for heap; no user `mmap`. (User heap uses `sbrk`/`brk`; user stack is fixed.)
+- No guard pages for heap. User heap uses `sbrk`/`brk`; user stack is fixed.
+  A minimal anonymous `mmap` (sbrk-backed) exists in libuser for port compat.
 - No full VMA/frame-ownership tracker (destroy walks user PDEs and frees PMM frames >= 16 MiB).
+- Per-task x87 FPU/SSE state is saved/restored on context switch (`fxsave`/`fxrstor`).
 
 ## Processes and scheduling
 
