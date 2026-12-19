@@ -10,7 +10,7 @@ QEMU="${QEMU:-qemu-system-i386}"
 
 PORT=45991
 
-"$QEMU" -m 32 \
+"$QEMU" -m 64 \
   -drive "file=$IMG,format=raw,if=ide" \
   -display none \
   -monitor "tcp:127.0.0.1:${PORT},server,nowait" \

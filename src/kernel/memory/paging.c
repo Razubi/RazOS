@@ -158,7 +158,7 @@ uint32_t paging_create_address_space(void)
     for (int i = 0; i < PAGE_DIRECTORY_ENTRIES; i++)
         dir[i] = 0;
 
-    // Share kernel PDEs covering the identity-mapped region (32 MiB => 8 PDEs).
+    // Share kernel PDEs covering the identity-mapped region (64 MiB => 16 PDEs).
     uint32_t shared = (PAGING_IDENTITY_SIZE + 0x3FFFFF) / 0x400000;
     for (uint32_t i = 0; i < shared && i < 1024; i++)
         dir[i] = g_PageDirectory[i];

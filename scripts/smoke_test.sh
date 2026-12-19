@@ -360,7 +360,7 @@ echo "Using image: $IMG"
 echo "Using monitor port: $MON_PORT"
 
 QEMU_LOG="$TMPDIR/qemu.log"
-"$QEMU" -m 32 \
+"$QEMU" -m 64 \
   -drive "file=$IMG_NATIVE,format=raw,if=ide" \
   -display none \
   -serial "file:$SER_NATIVE" \

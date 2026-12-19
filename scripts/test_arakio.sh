@@ -155,7 +155,7 @@ PY
 echo "Using image: $IMG"
 echo "Using monitor port: $MON_PORT"
 
-"$QEMU" -m 32 \
+"$QEMU" -m 64 \
   -drive "file=$IMG,format=raw,if=ide" \
   -display none \
   -monitor "tcp:127.0.0.1:${MON_PORT},server,nowait" \

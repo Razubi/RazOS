@@ -7,7 +7,9 @@
 // How much low memory is identity mapped after paging_initialize(). This
 // covers the kernel image and its BSS (including the task stacks), the VGA
 // text buffer and the structures left behind by the bootloader.
-#define PAGING_IDENTITY_SIZE    (32 * 1024 * 1024)
+// 64 MiB gives headroom for game workloads on machines booted with >= 64M RAM
+// (QEMU defaults to 32M; mapping the extra range is harmless).
+#define PAGING_IDENTITY_SIZE    (64 * 1024 * 1024)
 
 // Page directory / page table entry flags.
 typedef enum
