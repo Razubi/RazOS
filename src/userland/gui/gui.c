@@ -38,8 +38,36 @@
 #include "input.h"
 
 // ---------------------------------------------------------------------------
+// Frame buffers and presentation state
+// ---------------------------------------------------------------------------
+
+static ScreenCell g_Shadow[25][80];
+static ScreenCell g_Frame[25][80];
+static int g_ShadowValid = 0;
+static SyscallFrame g_SysFrame;
+
+static int g_FbMode = 0;
+static int g_FbTextUnavailable = 0;
+static int g_PresentUnavailable = 0;
+
+// ---------------------------------------------------------------------------
+// ARGB back buffer for the pixel-backed compositor (Stage 0).
+// 1280x720x32 = ~3.7 MB; lives in the GUI process heap (48 MB total).
+// Presented via SYS_FB_BLIT; falls back to SYS_FB_TEXT / ANSI.
+// ---------------------------------------------------------------------------
+
+static uint32_t g_ArgbBuf[1280 * 720];
+
+// 8x16 VGA font fetched from the kernel after fb_enable() (fb_get_font):
+// 256 glyphs, glyph c row r at g_Font[c * 32 + r]. Same font the kernel's
+// text renderer uses, so ARGB output matches text-mode output exactly.
+static uint8_t g_Font[256 * 32];
+static int g_FontLoaded = 0;
+
+// ---------------------------------------------------------------------------
 // Output helpers (ANSI fallback when SYS_PRESENT_FRAME is unavailable)
 // ---------------------------------------------------------------------------
+
 static char g_OutBuf[4096];
 static int g_OutLen = 0;
 
@@ -108,55 +136,85 @@ static void out_sgr_for_attr(unsigned char attr)
 }
 
 // ---------------------------------------------------------------------------
-// Frame buffers and presentation state
+// Render the composed 80x25 ScreenCell grid into the ARGB back buffer at 2x
+// scale (16x32 px per cell), using the VGA 8x16 font. Each cell's attr gives
+// foreground (low nibble) and background (high nibble) palette indices; the
+// alpha channel is set to 0xFF (opaque). The cursor cell swaps fg/bg colors.
 // ---------------------------------------------------------------------------
-static ScreenCell g_Shadow[25][80];
-static ScreenCell g_Frame[25][80];
-static int g_ShadowValid = 0;
-static SyscallFrame g_SysFrame;
 
-static int g_FbMode = 0;
-static int g_FbTextUnavailable = 0;
-static int g_PresentUnavailable = 0;
+// Standard VGA 16-color palette as 0x00RRGGBB (matches the kernel renderer).
+static const uint32_t kPalette[16] = {
+    0x000000, 0x0000AA, 0x00AA00, 0x00AAAA,
+    0xAA0000, 0xAA00AA, 0xAA5500, 0xAAAAAA,
+    0x555555, 0x5555FF, 0x55FF55, 0x55FFFF,
+    0xFF5555, 0xFF55FF, 0xFFFF55, 0xFFFFFF,
+};
 
-// ---------------------------------------------------------------------------
-// Composition: desktop
-// ---------------------------------------------------------------------------
-static void compose_desktop(ScreenCell frame[25][80])
+static void render_argb_buffer(ScreenCell frame[25][80], uint32_t* buf,
+                                int cursorCol, int cursorRow)
 {
-    for (int y = 0; y < 25; y++)
-        for (int x = 0; x < 80; x++)
-        {
-            frame[y][x].ch = ' ';
-            frame[y][x].attr = 0x00;
-        }
+    for (int i = 0; i < 1280 * 720; i++)
+        buf[i] = 0xFF000000u;
 
-    // Faint wallpaper watermark (windows draw over it).
-    frame_puts(frame, 10, 37, "RazOS", 0x08);
-    frame_puts(frame, 11, 31, "desktop - 1280x720", 0x01);
-
-    // Desktop icons: a colored block with a label underneath. Hover and
-    // keyboard selection paint a filled highlight behind both rows so the
-    // interactive state is obvious (color alone is not an affordance).
-    static const unsigned char colors[3] = { 0x2F, 0x1F, 0x8F }; // green/blue/gray
-    for (int i = 0; i < 3; i++)
+    for (int cy = 0; cy < 25; cy++)
     {
-        int row = 2 + i * 3;
-        int hovered = (icon_at(g_MouseX, g_MouseY) == i);
-        int selected = (g_DesktopSel == i || hovered);
-        if (selected)
+        for (int cx = 0; cx < 80; cx++)
         {
-            int w = (int)strlen(g_DesktopLabels[i]);
-            frame_fill(frame, row, 1, w + 2, ' ', 0x2A);     // green highlight bar
-            frame_fill(frame, row + 1, 1, w + 2, ' ', 0x2A);
+            ScreenCell* cell = &frame[cy][cx];
+            unsigned char attr = cell->attr;
+            unsigned char fg = attr & 0x0F;
+            unsigned char bg = (attr >> 4) & 0x0F;
+            if (cursorCol >= 0 && cursorRow >= 0 && cx == cursorCol && cy == cursorRow)
+            {
+                unsigned char t = fg;
+                fg = bg;
+                bg = t;
+            }
+            uint32_t fgColor = 0xFF000000u | kPalette[fg];
+            uint32_t bgColor = 0xFF000000u | kPalette[bg];
+
+            int baseRow = cy * 32;
+            int baseCol = cx * 16;
+
+            // Background: the full 16x32 cell.
+            for (int y = 0; y < 32; y++)
+            {
+                int py = baseRow + y;
+                if (py >= 720)
+                    break;
+                uint32_t* line = &buf[py * 1280];
+                for (int x = 0; x < 16; x++)
+                {
+                    int px = baseCol + x;
+                    if (px < 1280)
+                        line[px] = bgColor;
+                }
+            }
+
+            // Glyph: each font bit becomes a 2x2 pixel block.
+            unsigned char ch = (unsigned char)cell->ch;
+            for (int fy = 0; fy < 16; fy++)
+            {
+                uint8_t bits = g_Font[ch * 32 + fy];
+                if (bits == 0)
+                    continue;
+                int py = baseRow + fy * 2;
+                if (py + 1 >= 720)
+                    break;
+                for (int fx = 0; fx < 8; fx++)
+                {
+                    if (!(bits & (0x80 >> fx)))
+                        continue;
+                    int px = baseCol + fx * 2;
+                    if (px + 1 >= 1280)
+                        break;
+                    buf[py * 1280 + px] = fgColor;
+                    buf[py * 1280 + px + 1] = fgColor;
+                    buf[(py + 1) * 1280 + px] = fgColor;
+                    buf[(py + 1) * 1280 + px + 1] = fgColor;
+                }
+            }
         }
-        if (g_DesktopSel == i)
-            frame_put(frame, row, 0, '>', 0x2F);              // selected glyph marker
-        int attr = selected ? 0x2F : colors[i];
-        frame_put(frame, row, 2, (char)0xDB, attr);
-        frame_put(frame, row, 3, (char)0xDB, attr);
-        frame_put(frame, row, 4, (char)0xDB, attr);
-        frame_puts(frame, row + 1, 2, g_DesktopLabels[i], selected ? 0x2F : 0x0F);
     }
 }
 
@@ -193,6 +251,119 @@ static void emit_ansi_fallback(ScreenCell frame[25][80])
         for (int x = 0; x < 80; x++)
             g_Shadow[y][x] = frame[y][x];
     g_ShadowValid = 1;
+}
+
+// ---------------------------------------------------------------------------
+// Present the ARGB back buffer via fb_blit, with fb_text / ANSI fallbacks.
+// The VGA text buffer is kept in sync on success (cheap) so debuggers and the
+// smoke test can still read the screen as text.
+// ---------------------------------------------------------------------------
+
+static void present_argb_buffer(uint32_t* buf, int cursorCol, int cursorRow)
+{
+    // Pixel-backed presentation first, when a graphics mode is active.
+    if (g_FbMode && g_FontLoaded)
+    {
+        SyscallFbBlit blit;
+        blit.w = 1280;
+        blit.h = 720;
+        blit.x = 0;
+        blit.y = 0;
+        blit.pixels = buf;
+
+        if (fb_blit(&blit) == 0)
+        {
+            (void)present_frame(&g_SysFrame); // keep 0xB8000 text memory current
+            for (int y = 0; y < 25; y++)
+                for (int x = 0; x < 80; x++)
+                    g_Shadow[y][x] = g_Frame[y][x];
+            g_ShadowValid = 1;
+            return;
+        }
+    }
+
+    // Fall back to SYS_FB_TEXT (renders the grid via kernel VGA font at 2x).
+    if (g_FbMode && !g_FbTextUnavailable)
+    {
+        SyscallFbText t;
+        t.cells = g_SysFrame.cells;
+        t.cols = 80;
+        t.rows = SCREEN_ROWS;
+        t.scale = 2;
+        t.cursor_x = (cursorCol >= 0) ? cursorCol : 0;
+        t.cursor_y = (cursorRow >= 0) ? cursorRow : 0;
+        t.cursor_visible = (cursorCol >= 0 && cursorRow >= 0);
+
+        if (fb_text(&t) == 0)
+        {
+            if (!g_PresentUnavailable && present_frame(&g_SysFrame) < 0)
+                g_PresentUnavailable = 1;
+            for (int y = 0; y < 25; y++)
+                for (int x = 0; x < 80; x++)
+                    g_Shadow[y][x] = g_Frame[y][x];
+            g_ShadowValid = 1;
+            return;
+        }
+        g_FbTextUnavailable = 1;
+    }
+
+    // Text-cell presentation (VGA memory) when no graphics mode is active.
+    if (!g_PresentUnavailable)
+    {
+        if (present_frame(&g_SysFrame) >= 0)
+        {
+            for (int y = 0; y < 25; y++)
+                for (int x = 0; x < 80; x++)
+                    g_Shadow[y][x] = g_Frame[y][x];
+            g_ShadowValid = 1;
+            return;
+        }
+        g_PresentUnavailable = 1;
+    }
+
+    emit_ansi_fallback(g_Frame);
+}
+
+// ---------------------------------------------------------------------------
+// Composition: desktop
+// ---------------------------------------------------------------------------
+
+static void compose_desktop(ScreenCell frame[25][80])
+{
+    for (int y = 0; y < 25; y++)
+        for (int x = 0; x < 80; x++)
+        {
+            frame[y][x].ch = ' ';
+            frame[y][x].attr = 0x00;
+        }
+
+    // Faint wallpaper watermark (windows draw over it).
+    frame_puts(frame, 10, 37, "RazOS", 0x08);
+    frame_puts(frame, 11, 31, "desktop - 1280x720", 0x01);
+
+    // Desktop icons: a colored block with a label underneath. Hover and
+    // keyboard selection paint a filled highlight behind both rows so the
+    // interactive state is obvious (color alone is not an affordance).
+    static const unsigned char colors[3] = { 0x2F, 0x1F, 0x8F }; // green/blue/gray
+    for (int i = 0; i < 3; i++)
+    {
+        int row = 2 + i * 3;
+        int hovered = (icon_at(g_MouseX, g_MouseY) == i);
+        int selected = (g_DesktopSel == i || hovered);
+        if (selected)
+        {
+            int w = (int)strlen(g_DesktopLabels[i]);
+            frame_fill(frame, row, 1, w + 2, ' ', 0x2A);     // green highlight bar
+            frame_fill(frame, row + 1, 1, w + 2, ' ', 0x2A);
+        }
+        if (g_DesktopSel == i)
+            frame_put(frame, row, 0, '>', 0x2F);              // selected glyph marker
+        int attr = selected ? 0x2F : colors[i];
+        frame_put(frame, row, 2, (char)0xDB, attr);
+        frame_put(frame, row, 3, (char)0xDB, attr);
+        frame_put(frame, row, 4, (char)0xDB, attr);
+        frame_puts(frame, row + 1, 2, g_DesktopLabels[i], selected ? 0x2F : 0x0F);
+    }
 }
 
 static void draw(void)
@@ -256,60 +427,40 @@ static void draw(void)
     g_SysFrame.cursor_y = cursorVisible ? cursorRow : 0;
     g_SysFrame.cursor_visible = cursorVisible;
 
-    // Graphics mode: render the grid as pixels via the kernel font (2x scale
-    // = 16x32 px per cell on 1280x720). The VGA text buffer is kept in sync
-    // too (cheap) so debuggers and smoke tests can read it.
-    if (g_FbMode && !g_FbTextUnavailable)
-    {
-        SyscallFbText t;
-        t.cells = g_SysFrame.cells;
-        t.cols = 80;
-        t.rows = SCREEN_ROWS;
-        t.scale = 2;
-        t.cursor_x = cursorCol;
-        t.cursor_y = cursorRow;
-        t.cursor_visible = cursorVisible;
+    // Render the composed 80x25 grid into the ARGB back buffer at 2x scale
+    // (16x32 px per cell) using the kernel VGA font. This preserves exact
+    // visual parity with the text-cell mode while giving us a pixel-backed
+    // buffer that SYS_FB_BLIT can present.
+    if (g_FbMode && g_FontLoaded)
+        render_argb_buffer(g_Frame, g_ArgbBuf, cursorVisible ? cursorCol : -1,
+                           cursorVisible ? cursorRow : -1);
 
-        if (fb_text(&t) == 0)
-        {
-            if (!g_PresentUnavailable && present_frame(&g_SysFrame) < 0)
-                g_PresentUnavailable = 1;
-            return;
-        }
-        g_FbTextUnavailable = 1; // fall back to the text-mode presenter
-    }
-
-    if (!g_PresentUnavailable)
-    {
-        if (present_frame(&g_SysFrame) >= 0)
-        {
-            for (int y = 0; y < 25; y++)
-                for (int x = 0; x < 80; x++)
-                    g_Shadow[y][x] = g_Frame[y][x];
-            g_ShadowValid = 1;
-            return;
-        }
-        g_PresentUnavailable = 1;
-    }
-
-    emit_ansi_fallback(g_Frame);
+    // Presentation: pixel-backed blit first, then text-mode fallbacks.
+    present_argb_buffer(g_ArgbBuf, cursorVisible ? cursorCol : -1,
+                        cursorVisible ? cursorRow : -1);
 }
 
 // ---------------------------------------------------------------------------
 // Main loop
 // ---------------------------------------------------------------------------
+
 int main(int argc, char** argv, char** envp)
 {
     (void)argc; (void)argv; (void)envp;
 
     // Prefer the 1280x720 pixel framebuffer; fall back to the VGA text
-    // console when the display does not support it (or the syscall is
-    // missing from an older kernel).
+    // console when the display does not support it.
     {
         SyscallFbInfo fbi;
         if (fb_info(&fbi) == 0 && fbi.fb_active &&
             fb_enable(FB_MODE_1280x720x32) == 0)
+        {
             g_FbMode = 1;
+            // Fetch the kernel's 8x16 VGA font for the ARGB blitter. Without
+            // it the compositor falls back to the text presentation paths.
+            if (fb_get_font(g_Font) == 0)
+                g_FontLoaded = 1;
+        }
     }
 
     term_clear(&g_ShellTerm);
@@ -317,7 +468,6 @@ int main(int argc, char** argv, char** envp)
     win_init();
     manta_load("/");
 
-    // The Terminal is open at boot so the desktop is usable immediately.
     win_open(APP_SHELL);
     draw();
 
@@ -337,7 +487,6 @@ int main(int argc, char** argv, char** envp)
     {
         int activity = 0;
 
-        // 1) Keyboard: route to the focused app (or the desktop).
         for (;;)
         {
             unsigned char ch = 0;
@@ -352,7 +501,6 @@ int main(int argc, char** argv, char** envp)
         if (quit)
             break;
 
-        // 2) Shell output.
         if (!g_ShellDead && g_ShellOut >= 0)
         {
             char buf[256];
@@ -374,7 +522,6 @@ int main(int argc, char** argv, char** envp)
             }
         }
 
-        // 3) Mico output (ends the app on EOF).
         if (!g_MicoDead && g_MicoOut >= 0)
         {
             char buf[256];
@@ -391,7 +538,6 @@ int main(int argc, char** argv, char** envp)
             }
         }
 
-        // 4) Mouse events from the unified input queue.
         int mouseMoved = 0;
         InputEvent ev;
         while (input_next(&ev) > 0)
@@ -415,22 +561,16 @@ int main(int argc, char** argv, char** envp)
             if (ev.wheel != 0)
             {
                 if (g_Focus == APP_MANTA)
-                {
                     manta_scroll(ev.wheel);
-                }
                 else if (g_Focus >= 0)
                 {
                     Term* t = term_for(g_Focus);
-                    int rows = term_view_rows(g_Focus);
                     t->scrollBack += ev.wheel * 3;
-                    term_clamp_scroll(t, rows);
+                    term_clamp_scroll(t, term_view_rows(g_Focus));
                 }
                 activity = 1;
             }
 
-            // Edge detection: ev.pressed is authoritative when set; fall back
-            // to the prevButtons edge for moves while the button is held.
-            // Left = select/drag, right = context menu.
             int leftPressed = (ev.pressed & 1) || ((ev.buttons & 1) && !(prevButtons & 1));
             int rightPressed = (ev.pressed & 2) || ((ev.buttons & 2) && !(prevButtons & 2));
             if (leftPressed)
@@ -457,7 +597,7 @@ int main(int argc, char** argv, char** envp)
     session_stop_shell();
     session_mico_terminate();
     if (g_FbMode)
-        fb_enable(FB_MODE_OFF); // restore the text console
+        fb_enable(FB_MODE_OFF);
     printf("\x1b[0m\x1b[H");
     return 0;
 }
