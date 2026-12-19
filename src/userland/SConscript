@@ -35,6 +35,12 @@ crt0 = env.Object(os.path.relpath(env.File('libuser/crt0.c').srcnode().path,
 # --- programs: each is a small ELF linked at 0x40000000 ---
 # gui is listed first so it's the one embedded and run by the kernel;
 # it spawns the shell (/bin/shell.elf) inside its terminal window.
+# Multi-source programs; anything not listed is a single <name>/<name>.c.
+program_sources = {
+    'gui': ['gui/gui.c', 'gui/term.c', 'gui/wm.c', 'gui/manta.c',
+            'gui/session.c', 'gui/input.c'],
+}
+
 program_names = ['gui', 'shell', 'hello', 'mico', 'ls', 'cat', 'echo',
                  'cp', 'head', 'tail', 'grep', 'hexdump', 'date', 'sleep',
                  'fbtest', 'ptytest', 'arakio']
@@ -44,9 +50,12 @@ flat_binaries = []
 
 for name in program_names:
     prog_env = env.Clone()
-    source = prog_env.File(f'{name}/{name}.c').srcnode().path
-    obj = prog_env.Object(os.path.relpath(source, prog_env.Dir('.').srcnode().path))
-    elf = prog_env.Program(name + '.elf', [crt0, obj, libuser])[0]
+    sources = program_sources.get(name, [f'{name}/{name}.c'])
+    objs = []
+    for src in sources:
+        source = prog_env.File(src).srcnode().path
+        objs.append(prog_env.Object(os.path.relpath(source, prog_env.Dir('.').srcnode().path)))
+    elf = prog_env.Program(name + '.elf', [crt0] + objs + [libuser])[0]
     prog_env.Default(elf)
     program_nodes.append(elf)
 
