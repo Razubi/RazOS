@@ -1095,6 +1095,204 @@ static void redraw_line(const char* prompt, const char* buf, int len, int cursor
         putchar('\b');
 }
 
+// --- tab completion (builtins, PATH executables, directories/files) ---
+#define COMP_MAX 24
+
+typedef struct {
+    char name[64];
+    unsigned char isDir;
+} CompMatch;
+
+static int is_word_sep(char c) {
+    return c == ' ' || c == '\t' || c == ';' || c == '|' ||
+           c == '&' || c == '<' || c == '>' || c == '(' || c == ')';
+}
+
+static void comp_add(CompMatch* m, int* count, const char* name, int isDir) {
+    if (*count >= COMP_MAX || !name || !name[0])
+        return;
+    for (int i = 0; i < *count; i++)
+        if (strcmp(m[i].name, name) == 0)
+            return;
+    int n = *count;
+    strncpy(m[n].name, name, sizeof(m[n].name) - 1);
+    m[n].name[sizeof(m[n].name) - 1] = '\0';
+    m[n].isDir = (unsigned char)(isDir ? 1 : 0);
+    (*count)++;
+}
+
+static void comp_sort(CompMatch* m, int count) {
+    for (int i = 1; i < count; i++) {
+        CompMatch key = m[i];
+        int j = i - 1;
+        while (j >= 0 && strcmp(m[j].name, key.name) > 0) {
+            m[j + 1] = m[j];
+            j--;
+        }
+        m[j + 1] = key;
+    }
+}
+
+static int comp_has_suffix(const char* s, const char* suffix) {
+    int sl = (int)strlen(s), fl = (int)strlen(suffix);
+    if (sl < fl) return 0;
+    return strcmp(s + sl - fl, suffix) == 0;
+}
+
+static void comp_scan_dir(const char* dirPath, const char* base, int baseLen,
+                          int stripElf, CompMatch* m, int* count) {
+    int fd = opendir(dirPath);
+    if (fd < 0)
+        return;
+    SyscallDirent ent;
+    while (readdir_fd(fd, &ent) == 1) {
+        if (strcmp(ent.name, ".") == 0 || strcmp(ent.name, "..") == 0)
+            continue;
+        if (stripElf) {
+            if (ent.isDir) continue;
+            if (!comp_has_suffix(ent.name, ".elf")) continue;
+        }
+        if (strncmp(ent.name, base, (size_t)baseLen) != 0)
+            continue;
+        if (stripElf) {
+            int nl = (int)strlen(ent.name) - 4;
+            if (nl <= 0) continue;
+            char tmp[64];
+            if (nl > (int)sizeof(tmp) - 1) nl = (int)sizeof(tmp) - 1;
+            memcpy(tmp, ent.name, (size_t)nl);
+            tmp[nl] = '\0';
+            comp_add(m, count, tmp, 0);
+        } else {
+            comp_add(m, count, ent.name, ent.isDir);
+        }
+    }
+    close(fd);
+}
+
+static void shell_complete(char* buf, int bufSize, int* pLen, int* pCursor) {
+    int len = *pLen;
+    int cursor = *pCursor;
+    int start = cursor;
+    while (start > 0 && !is_word_sep(buf[start - 1]))
+        start--;
+
+    char prefix[128];
+    int plen = cursor - start;
+    if (plen >= (int)sizeof(prefix))
+        return;
+    memcpy(prefix, buf + start, (size_t)plen);
+    prefix[plen] = '\0';
+
+    // Command position: at line start or after a control/separator token.
+    int cmdPos = 1;
+    for (int i = start - 1; i >= 0; i--) {
+        if (buf[i] == ' ' || buf[i] == '\t') continue;
+        cmdPos = (buf[i] == ';' || buf[i] == '|' || buf[i] == '&' || buf[i] == '(');
+        break;
+    }
+
+    int slash = -1;
+    for (int i = 0; i < plen; i++)
+        if (prefix[i] == '/') slash = i;
+
+    char dirPart[128];
+    char base[64];
+    int dlen = slash >= 0 ? slash + 1 : 0;
+    if (dlen >= (int)sizeof(dirPart)) dlen = (int)sizeof(dirPart) - 1;
+    memcpy(dirPart, prefix, (size_t)dlen);
+    dirPart[dlen] = '\0';
+    int blen = plen - dlen;
+    if (blen >= (int)sizeof(base)) blen = (int)sizeof(base) - 1;
+    memcpy(base, prefix + dlen, (size_t)blen);
+    base[blen] = '\0';
+
+    CompMatch matches[COMP_MAX];
+    int nmatch = 0;
+
+    if (slash < 0 && cmdPos) {
+        // Builtin command names.
+        for (int i = 0; i < g_CommandCount; i++) {
+            if (strncmp(g_Commands[i].name, base, (size_t)blen) == 0)
+                comp_add(matches, &nmatch, g_Commands[i].name, 0);
+        }
+        // PATH executables (strip .elf for the command name).
+        const char* pathEnv = env_get("PATH");
+        if (!pathEnv || !pathEnv[0]) pathEnv = "/bin";
+        const char* p = pathEnv;
+        while (1) {
+            const char* colon = strchr(p, ':');
+            int segLen = colon ? (int)(colon - p) : (int)strlen(p);
+            char dir[128];
+            if (segLen == 0) {
+                dir[0] = '.'; dir[1] = '\0';
+            } else {
+                if (segLen >= (int)sizeof(dir)) segLen = (int)sizeof(dir) - 1;
+                memcpy(dir, p, (size_t)segLen);
+                dir[segLen] = '\0';
+            }
+            comp_scan_dir(dir, base, blen, 1, matches, &nmatch);
+            if (!colon) break;
+            p = colon + 1;
+        }
+    } else {
+        // Filesystem path completion relative to the typed directory prefix.
+        char openPath[128];
+        if (dlen == 0) {
+            strncpy(openPath, ".", sizeof(openPath) - 1);
+            openPath[sizeof(openPath) - 1] = '\0';
+        } else {
+            int n = dlen;
+            if (n >= (int)sizeof(openPath)) n = (int)sizeof(openPath) - 1;
+            memcpy(openPath, dirPart, (size_t)n);
+            openPath[n] = '\0';
+            while (n > 1 && openPath[n - 1] == '/')
+                openPath[--n] = '\0';
+        }
+        comp_scan_dir(openPath, base, blen, 0, matches, &nmatch);
+    }
+
+    if (nmatch == 0)
+        return;
+    comp_sort(matches, nmatch);
+
+    if (nmatch > 1) {
+        putchar('\n');
+        for (int i = 0; i < nmatch; i++)
+            printf("%s%s  ", matches[i].name, matches[i].isDir ? "/" : "");
+        putchar('\n');
+        return;
+    }
+
+    // Single match: replace the token and add a trailing slash/space.
+    char rep[192];
+    int rn = 0;
+    for (int i = 0; i < dlen && rn < (int)sizeof(rep) - 4; i++)
+        rep[rn++] = dirPart[i];
+    const char* name = matches[0].name;
+    for (int i = 0; name[i] && rn < (int)sizeof(rep) - 4; i++)
+        rep[rn++] = name[i];
+    char suffix = 0;
+    if (matches[0].isDir)
+        suffix = '/';
+    else if (slash < 0 && cmdPos)
+        suffix = ' ';
+    else if (!cmdPos)
+        suffix = ' ';
+    if (suffix && rn < (int)sizeof(rep) - 1)
+        rep[rn++] = suffix;
+    rep[rn] = '\0';
+
+    int newLen = len - plen + rn;
+    if (newLen >= bufSize)
+        return;
+    memmove(buf + start + rn, buf + cursor, (size_t)(len - cursor + 1));
+    memcpy(buf + start, rep, (size_t)rn);
+    len = newLen;
+    cursor = start + rn;
+    *pLen = len;
+    *pCursor = cursor;
+}
+
 // Returns 1 line ready, 0 cancelled (Ctrl+C).
 static int read_line_editor(const char* prompt, char* buf, int bufSize) {
     int len = 0;
@@ -1183,44 +1381,7 @@ static int read_line_editor(const char* prompt, char* buf, int bufSize) {
             continue;
         }
         if (c == '\t') {
-            int start = cursor;
-            while (start > 0 && buf[start-1] != ' ' && buf[start-1] != '\t') start--;
-            int plen = cursor - start;
-            char matches[8][64];
-            int nmatch = 0;
-            int matchIsDir = 0;
-            int dfd = opendir(".");
-            if (dfd >= 0) {
-                SyscallDirent ent;
-                while (readdir_fd(dfd, &ent) == 1) {
-                    if (strncmp(ent.name, buf + start, (size_t)plen) == 0 && nmatch < 8) {
-                        strncpy(matches[nmatch], ent.name, 63);
-                        matches[nmatch][63] = '\0';
-                        matchIsDir = ent.isDir;
-                        nmatch++;
-                    }
-                }
-                close(dfd);
-            }
-            if (nmatch == 1) {
-                int mlen = (int)strlen(matches[0]);
-                // Account for the retained suffix after the cursor: the
-                // replaced prefix is `plen` chars, the rest shifts right.
-                int newLen = len - plen + mlen + (matchIsDir ? 1 : 0);
-                if (newLen < bufSize) {
-                    memmove(buf + start + mlen + (matchIsDir?1:0), buf + cursor, (size_t)(len - cursor + 1));
-                    memcpy(buf + start, matches[0], (size_t)mlen);
-                    if (matchIsDir) buf[start + mlen] = '/';
-                    int delta = (start + mlen + (matchIsDir?1:0)) - cursor;
-                    len += delta;
-                    cursor += delta;
-                }
-            } else if (nmatch > 1) {
-                putchar('\n');
-                for (int i = 0; i < nmatch; i++)
-                    printf("%s  ", matches[i]);
-                putchar('\n');
-            }
+            shell_complete(buf, bufSize, &len, &cursor);
             redraw_line(prompt, buf, len, cursor);
             continue;
         }

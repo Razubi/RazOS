@@ -29,20 +29,41 @@ void win_open(int app);
 int window_at(int mx, int my);
 void focus_cycle(int dir);
 
+// Context menu kinds (menu_open_context).
+#define CTX_NONE         0
+#define CTX_DESKTOP      1
+#define CTX_DESKTOP_ICON 2
+#define CTX_TITLEBAR     3
+#define CTX_TERMINAL     4
+#define CTX_MANTA        5
+#define CTX_TASKBAR      6
+
 // Shared view helpers.
 const char* app_title(int app);
 int term_view_rows(int app);
+int taskbar_app_at(int x);
 
 // Composition.
 void compose_window(ScreenCell frame[25][80], int app);
 void compose_menubar(ScreenCell frame[25][80]);
 void compose_taskbar(ScreenCell frame[25][80]);
 void compose_menu_dropdown(ScreenCell frame[25][80]);
+void compose_tooltip(ScreenCell frame[25][80]);
+
+// Modal info dialog (About etc.).
+int dialog_is_open(void);
+void dialog_open(const char* title, const char* line1, const char* line2);
+void dialog_close(void);
+void compose_dialog(ScreenCell frame[25][80]);
 
 // Menu state + interaction (click/keyboard).
 int menu_is_open(void);
 void menu_close(void);
-int menu_key(unsigned char ch); // 1 = consumed by the open dropdown
+void menu_close_all(void);
+void menu_open_context(int kind, int payload, int x, int y);
+int menu_key(unsigned char ch); // 1 = consumed by open menu/dialog
+int menu_click(int mx, int my);
+void menu_mouse_move(int mx, int my);
 int menubar_click(int x);
 int menu_dropdown_click(int x, int y);
 void taskbar_click(int x);

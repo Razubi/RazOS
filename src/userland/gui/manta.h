@@ -46,6 +46,7 @@ void manta_next_sort(void);      // cycle sort order and reload
 
 // Input + composition.
 void manta_key(int ch);
-void manta_click(int row, int col);
+void manta_click(int row, int col, int isDouble);
+void manta_right_click(int row, int col, int mx, int my);
 void manta_scroll(int wheel);
 void compose_manta_content(ScreenCell frame[25][80], int ix, int iy, int iw, int ih);

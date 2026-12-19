@@ -38,7 +38,7 @@ crt0 = env.Object(os.path.relpath(env.File('libuser/crt0.c').srcnode().path,
 # Multi-source programs; anything not listed is a single <name>/<name>.c.
 program_sources = {
     'gui': ['gui/gui.c', 'gui/term.c', 'gui/wm.c', 'gui/manta.c',
-            'gui/session.c', 'gui/input.c'],
+            'gui/session.c', 'gui/input.c', 'gui/clipboard.c'],
 }
 
 program_names = ['gui', 'shell', 'hello', 'mico', 'ls', 'cat', 'echo',

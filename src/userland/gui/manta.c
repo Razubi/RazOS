@@ -582,7 +582,7 @@ void manta_key(int ch)
     }
 }
 
-void manta_click(int row, int col)
+void manta_click(int row, int col, int isDouble)
 {
     AppWindow* w = &g_Win[APP_MANTA];
     int ix = w->x + 1, iy = w->y + 1, iw = w->w - 2, ih = w->h - 2;
@@ -605,18 +605,43 @@ void manta_click(int row, int col)
         }
         return;
     }
-    // File list.
+    // File list: single click selects, double-click opens (Enter also opens).
     if (col >= listX && col <= listX1 && row >= listTop && row < listTop + rows)
     {
         int idx = g_MantaTop + (row - listTop);
         if (idx >= 0 && idx < g_MantaCount)
         {
-            if (idx == g_MantaSel)
+            g_MantaSel = idx;
+            if (isDouble)
                 manta_open_selected();
-            else
-                g_MantaSel = idx;
         }
     }
+}
+
+void manta_right_click(int row, int col, int mx, int my)
+{
+    AppWindow* w = &g_Win[APP_MANTA];
+    int ix = w->x + 1, iy = w->y + 1, iw = w->w - 2, ih = w->h - 2;
+    int listTop = iy + 1;
+    int rows = ih - 2;
+    int sideW = 15;
+    int sepX = ix + sideW;
+    int listX = sepX + 2;
+    int listX1 = ix + iw - 1;
+    if (rows < 1) rows = 1;
+
+    // Right-clicking a row selects it before opening the context menu.
+    if (col >= ix && col < sepX && row >= listTop + 1 && row <= listTop + MANTA_PLACE_COUNT)
+    {
+        g_MantaSideSel = row - (listTop + 1);
+    }
+    else if (col >= listX && col <= listX1 && row >= listTop && row < listTop + rows)
+    {
+        int idx = g_MantaTop + (row - listTop);
+        if (idx >= 0 && idx < g_MantaCount)
+            g_MantaSel = idx;
+    }
+    menu_open_context(CTX_MANTA, APP_MANTA, mx, my);
 }
 
 void compose_manta_content(ScreenCell frame[25][80], int ix, int iy, int iw, int ih)
@@ -662,6 +687,8 @@ void compose_manta_content(ScreenCell frame[25][80], int ix, int iy, int iw, int
     {
         unsigned char attr = (i == g_MantaSideSel) ? 0x2F : 0x0F;
         frame_fill(frame, sy, ix, sideW, ' ', attr);
+        if (i == g_MantaSideSel)
+            frame_put(frame, sy, ix, '>', 0x2F); // non-color selection marker
         frame_put(frame, sy, ix + 1, (char)(i == MANTA_PLACE_COUNT - 1 ? 0x02 : 0x10),
                   (i == g_MantaSideSel) ? 0x2F : 0x0A);
         frame_puts(frame, sy, ix + 3, g_MantaPlaceNames[i], attr);
@@ -676,6 +703,8 @@ void compose_manta_content(ScreenCell frame[25][80], int ix, int iy, int iw, int
         unsigned char base = selected ? 0x2F : 0x00;
 
         frame_fill(frame, y, listX, listX1 - listX + 1, ' ', base);
+        if (selected)
+            frame_put(frame, y, listX - 1, '>', 0x2F); // non-color selection marker
         if (idx >= g_MantaCount)
             continue;
 

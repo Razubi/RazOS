@@ -150,6 +150,8 @@ static void compose_desktop(ScreenCell frame[25][80])
             frame_fill(frame, row, 1, w + 2, ' ', 0x2A);     // green highlight bar
             frame_fill(frame, row + 1, 1, w + 2, ' ', 0x2A);
         }
+        if (g_DesktopSel == i)
+            frame_put(frame, row, 0, '>', 0x2F);              // selected glyph marker
         int attr = selected ? 0x2F : colors[i];
         frame_put(frame, row, 2, (char)0xDB, attr);
         frame_put(frame, row, 3, (char)0xDB, attr);
@@ -206,6 +208,8 @@ static void draw(void)
     compose_menubar(g_Frame);
     compose_taskbar(g_Frame);
     compose_menu_dropdown(g_Frame);
+    compose_tooltip(g_Frame);
+    compose_dialog(g_Frame);
 
     // Mouse pointer (text-mode arrow) on top of everything. It is part of
     // the composed frame, so it is repainted only when it moves.
@@ -405,7 +409,7 @@ int main(int argc, char** argv, char** envp)
                 g_MouseX = mx;
                 g_MouseY = my;
                 mouseMoved = 1;
-                mouse_move(mx, my);
+                mouse_move(mx, my, ev.buttons);
             }
 
             if (ev.wheel != 0)
@@ -426,10 +430,17 @@ int main(int argc, char** argv, char** envp)
 
             // Edge detection: ev.pressed is authoritative when set; fall back
             // to the prevButtons edge for moves while the button is held.
-            int pressed = (ev.pressed & 1) || ((ev.buttons & 1) && !(prevButtons & 1));
-            if (pressed)
+            // Left = select/drag, right = context menu.
+            int leftPressed = (ev.pressed & 1) || ((ev.buttons & 1) && !(prevButtons & 1));
+            int rightPressed = (ev.pressed & 2) || ((ev.buttons & 2) && !(prevButtons & 2));
+            if (leftPressed)
             {
                 mouse_press(mx, my, 1);
+                activity = 1;
+            }
+            if (rightPressed)
+            {
+                mouse_press(mx, my, 2);
                 activity = 1;
             }
             if ((ev.released & 1) || !(ev.buttons & 1))
