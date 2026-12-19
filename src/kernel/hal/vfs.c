@@ -7,6 +7,7 @@
 #include <scheduler/scheduler.h>
 #include <memory/heap.h>
 #include <memory/pmm.h>
+#include <drivers/pcspeaker.h>
 #include <debug.h>
 #include <memory.h>
 
@@ -87,6 +88,7 @@ static VFS_PipeObj g_Pipes[VFS_MAX_PIPES];
 #define VFS_DEV_TTY    101  // reads from stdin, writes to stdout
 #define VFS_DEV_ZERO   102  // reads return zeros, writes are discarded
 #define VFS_DEV_RANDOM 103  // reads return pseudo-random bytes
+#define VFS_DEV_PCSPK  104  // PC speaker: write 2x uint32_t {freq_hz, duration_ms}
 
 typedef struct
 {
@@ -102,6 +104,7 @@ static const VFS_DevNode g_DevNodes[] = {
     { "console", VFS_DEV_TTY },
     { "serial", VFS_FD_SERIAL },
     { "debug", VFS_FD_DEBUG },
+    { "pcspk", VFS_DEV_PCSPK },
 };
 
 #define VFS_DEV_COUNT (sizeof(g_DevNodes) / sizeof(g_DevNodes[0]))
@@ -829,6 +832,27 @@ int VFS_Write(fd_t file, uint8_t* data, size_t size)
         case VFS_DEV_ZERO:
         case VFS_DEV_RANDOM:
             return (int)size; // discard writes
+        case VFS_DEV_PCSPK:
+        {
+            // Accept {uint32_t freq_hz, uint32_t duration_ms} or a single uint32_t freq.
+            uint32_t freq = 0;
+            uint32_t dur = 0;
+            if (size >= sizeof(uint32_t) * 2)
+            {
+                memcpy(&freq, data, sizeof(uint32_t));
+                memcpy(&dur, data + sizeof(uint32_t), sizeof(uint32_t));
+            }
+            else if (size >= sizeof(uint32_t))
+            {
+                memcpy(&freq, data, sizeof(uint32_t));
+            }
+            (void)dur; // duration handled by caller (start/stop); beep is non-blocking
+            if (freq == 0)
+                pcspeaker_off();
+            else
+                pcspeaker_on(freq);
+            return (int)size;
+        }
         case VFS_DEV_TTY:     // fall through: tty writes are console writes
         case VFS_FD_STDOUT:
         case VFS_FD_STDERR:
@@ -916,7 +940,8 @@ int VFS_Read(fd_t file, uint8_t* data, size_t size)
         switch (e->dev_id)
         {
         case VFS_DEV_NULL:
-            return 0; // /dev/null: EOF
+        case VFS_DEV_PCSPK:
+            return 0; // EOF
         case VFS_DEV_ZERO:
             for (size_t i = 0; i < size; i++)
                 data[i] = 0;

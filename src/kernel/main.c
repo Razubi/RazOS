@@ -10,6 +10,7 @@
 #include <userland/loader.h>
 #include <memory/heap.h>
 #include <drivers/ata.h>
+#include <drivers/pcspeaker.h>
 #include <fs/fat.h>
 #include <syscall/syscall.h>
 #include <debug.h>
@@ -58,6 +59,9 @@ void start(BootParams* bootParams)
 
     // Enable x87 FPU/SSE so userland/game code can use floating point.
     i686_FPU_Initialize();
+
+    // PC speaker (simple tone/beep for games).
+    pcspeaker_init();
 
     // GDT/IDT/ISR are up at this point, so the page-fault handler can be
     // registered and paging can be enabled before the first task runs.
