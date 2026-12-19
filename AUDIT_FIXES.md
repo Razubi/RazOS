@@ -53,8 +53,8 @@
 ## Verification
 
 - Build after every batch: success.
-- `./scripts/smoke_test.sh`: **13 passed, 0 failed** (after batch 2, 3 and 4).
-- `python3 scripts/regress_a01.py fb`: **7 passed, 0 failed** (before batches 3/4; re-run pending).
+- `./scripts/smoke_test.sh`: **13 passed, 0 failed** (after batches 2, 3 and 4).
+- `python3 scripts/regress_a01.py all`: **24 passed, 0 failed** (wheel/drag/fb/usb/pty — full suite after all batches).
 
 ## Not yet implemented (deferred)
 
