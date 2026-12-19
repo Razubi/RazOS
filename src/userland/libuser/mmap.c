@@ -1,21 +1,21 @@
 #include <sys/mman.h>
+#include <syscall/syscall.h>
 #include <stdint.h>
-#include <stdlib.h>
 #include <errno.h>
 
-/* Minimal anonymous mmap for RazOS userland.
- * RazOS has no VMA/MMU file-mapping API; this backs MAP_ANONYMOUS requests
- * with page-aligned sbrk() memory. munmap is a no-op (leak) because the
- * brk heap has no hole support. Enough for game ports that use mmap for
- * large anonymous allocations. */
+/* Real anonymous mmap via SYS_MMAP (kernel VMA-tracked, page-granular). */
+
+static inline long _syscall1(long n, long a1)
+{
+    long ret;
+    __asm__ volatile("int $0x80" : "=a"(ret) : "a"(n), "b"(a1) : "memory");
+    return ret;
+}
 
 void* mmap(void* addr, size_t len, int prot, int flags, int fd, long offset)
 {
-    (void)addr;
-    (void)prot;
     (void)fd;
     (void)offset;
-
     if (len == 0)
     {
         errno = EINVAL;
@@ -23,42 +23,44 @@ void* mmap(void* addr, size_t len, int prot, int flags, int fd, long offset)
     }
     if (!(flags & MAP_ANONYMOUS))
     {
-        /* File-backed mmap not supported. */
         errno = ENOSYS;
         return MAP_FAILED;
     }
 
-    /* Round up to page size and align via sbrk. */
-    size_t page = 4096;
-    size_t rounded = (len + page - 1) & ~(page - 1);
+    SyscallMmap req;
+    req.addr = (uint32_t)(uintptr_t)addr;
+    req.length = (uint32_t)len;
+    req.prot = (uint32_t)prot;
+    req.flags = (uint32_t)flags;
+    req.fd = 0;
+    req.offset = 0;
+    req.result = 0;
 
-    /* Align current break to page boundary. */
-    void* cur = sbrk(0);
-    uintptr_t cur_addr = (uintptr_t)cur;
-    uintptr_t aligned = (cur_addr + page - 1) & ~(page - 1);
-    if (aligned != cur_addr)
+    long r = _syscall1(SYS_MMAP, (long)(uintptr_t)&req);
+    if (r < 0 || req.result == 0 || req.result == (uint32_t)-1)
     {
-        if (sbrk((intptr_t)(aligned - cur_addr)) == (void*)-1)
-        {
-            errno = ENOMEM;
-            return MAP_FAILED;
-        }
-    }
-
-    void* mem = sbrk((intptr_t)rounded);
-    if (mem == (void*)-1)
-    {
-        errno = ENOMEM;
+        if (errno == 0) errno = ENOMEM;
         return MAP_FAILED;
     }
-    return mem;
+    return (void*)(uintptr_t)req.result;
 }
 
 int munmap(void* addr, size_t len)
 {
-    (void)addr;
-    (void)len;
-    /* No hole support in brk heap; leak is acceptable for game lifetime. */
+    if (addr == 0 || len == 0)
+    {
+        errno = EINVAL;
+        return -1;
+    }
+    SyscallMunmap req;
+    req.addr = (uint32_t)(uintptr_t)addr;
+    req.length = (uint32_t)len;
+    long r = _syscall1(SYS_MUNMAP, (long)(uintptr_t)&req);
+    if (r < 0)
+    {
+        errno = EINVAL;
+        return -1;
+    }
     return 0;
 }
 
@@ -67,6 +69,6 @@ int mprotect(void* addr, size_t len, int prot)
     (void)addr;
     (void)len;
     (void)prot;
-    /* No page-protection API; memory is already RWX in this model. */
+    /* No page-protection enforcement in this kernel model. */
     return 0;
 }

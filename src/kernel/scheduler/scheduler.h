@@ -69,6 +69,17 @@ int Scheduler_DeliverSignal(Registers* regs);
 // User heap break (SYS_BRK). Returns previous break, or (uint32_t)-1 on error.
 uint32_t Scheduler_Brk(uint32_t newTop);
 
+// Returns 1 if addr falls in the current task's user-stack guard page.
+int Scheduler_IsStackGuardFault(uint32_t addr);
+
+// Grow the user stack by one page when a guard-page fault is legitimate.
+// Returns 0 on success (faulting access can be retried), -1 on failure.
+int Scheduler_GrowUserStack(uint32_t faultAddr);
+
+// Anonymous mmap/munmap (SYS_MMAP/SYS_MUNMAP). Returns mapped addr or (uint32_t)-1.
+uint32_t Scheduler_Mmap(uint32_t addrHint, uint32_t length, uint32_t prot, uint32_t flags);
+int Scheduler_Munmap(uint32_t addr, uint32_t length);
+
 // Copy up to max entries of process info. Returns number copied.
 int Scheduler_ListProcs(SyscallProcInfo* out, int max);
 

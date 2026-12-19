@@ -1084,6 +1084,30 @@ void __attribute__((cdecl)) i686_Syscall_Handler(Registers* regs)
             break;
         }
 
+        case SYS_MMAP:
+        {
+            SyscallMmap* u = (SyscallMmap*)(uintptr_t)arg1;
+            if (u == NULL || !user_range_ok(u, sizeof(*u))) { regs->eax = (uint32_t)-1; break; }
+            SyscallMmap k;
+            if (copy_from_user(&k, u, sizeof(k)) != 0) { regs->eax = (uint32_t)-1; break; }
+            uint32_t addr = Scheduler_Mmap(k.addr, k.length, k.prot, k.flags);
+            if (addr == (uint32_t)-1) { regs->eax = (uint32_t)-1; break; }
+            k.result = addr;
+            if (copy_to_user(u, &k, sizeof(k)) != 0) { regs->eax = (uint32_t)-1; break; }
+            regs->eax = 0;
+            break;
+        }
+
+        case SYS_MUNMAP:
+        {
+            SyscallMunmap* u = (SyscallMunmap*)(uintptr_t)arg1;
+            if (u == NULL || !user_range_ok(u, sizeof(*u))) { regs->eax = (uint32_t)-1; break; }
+            SyscallMunmap k;
+            if (copy_from_user(&k, u, sizeof(k)) != 0) { regs->eax = (uint32_t)-1; break; }
+            regs->eax = (uint32_t)Scheduler_Munmap(k.addr, k.length);
+            break;
+        }
+
         case SYS_SHUTDOWN:
             // Power off (ACPI S5, with hardware fallbacks). Never returns.
             acpi_shutdown();
@@ -1167,13 +1191,32 @@ void __attribute__((cdecl)) i686_ISR_Handler(Registers* regs)
         log_crit(MODULE, "  esp=%x  ebp=%x  eip=%x  eflags=%x  cs=%x  ds=%x  ss=%x",
                regs->esp, regs->ebp, regs->eip, regs->eflags, regs->cs, regs->ds, regs->ss);
 
-        log_crit(MODULE, "  interrupt=%x  errorcode=%x", regs->interrupt, regs->error);
+        {
+            uint32_t cr2 = 0;
+            __asm__ volatile("mov %%cr2, %0" : "=r"(cr2));
+            log_crit(MODULE, "  interrupt=%x  errorcode=%x  cr2=%x", regs->interrupt, regs->error, cr2);
+        }
 
         if ((regs->cs & 3) == 3)
         {
+            // User-mode page fault on the stack guard: grow the stack and retry.
+            uint32_t cr2 = 0;
+            __asm__ volatile("mov %%cr2, %0" : "=r"(cr2));
+            if (regs->interrupt == 14 && Scheduler_IsStackGuardFault(cr2))
+            {
+                if (Scheduler_GrowUserStack(cr2) == 0)
+                {
+                    // Mapped a new stack page; retry the faulting instruction.
+                    g_ISRRegs = previousRegs;
+                    return;
+                }
+                log_err(MODULE, "User stack overflow (guard page hit) at 0x%x", cr2);
+            }
+            else if (regs->interrupt == 14)
+            {
+                log_err(MODULE, "User page fault at 0x%x (eip=0x%x err=0x%x)", cr2, regs->eip, regs->error);
+            }
             // User-mode fault: kill the offending task, keep the kernel/GUI alive.
-            // ExitWithStatus dispatches and rewrites the stacked frame, so return
-            // to the ISR epilogue instead of falling through to the panic below.
             log_err(MODULE, "Killing user task after exception %d", regs->interrupt);
             Scheduler_SyscallGuardReset();
             Scheduler_ExitWithStatus(128 + (int)regs->interrupt);

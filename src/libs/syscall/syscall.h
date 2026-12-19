@@ -55,6 +55,22 @@
 #define SYS_SHUTDOWN    45
 #define SYS_REBOOT      46
 #define SYS_FB_MAP      47
+#define SYS_MMAP        48
+#define SYS_MUNMAP      49
+
+// mmap prot/flags (minimal subset)
+#define PROT_NONE   0x0
+#define PROT_READ   0x1
+#define PROT_WRITE  0x2
+#define PROT_EXEC   0x4
+
+#define MAP_SHARED    0x01
+#define MAP_PRIVATE   0x02
+#define MAP_FIXED     0x10
+#define MAP_ANONYMOUS 0x20
+#define MAP_ANON      MAP_ANONYMOUS
+
+#define MAP_FAILED ((void*)-1)
 
 // Framebuffer modes for SYS_FB_ENABLE (arg1). FB_MODE_OFF restores the
 // text console.
@@ -142,6 +158,24 @@ typedef struct {
     uint32_t pitch;     // bytes per scanline
     uint32_t bpp;
 } SyscallFbMap;
+
+// SYS_MMAP arg (arg1 = SyscallMmap*). Anonymous mappings only for now.
+// On success returns mapped address in `result` and 0 from syscall; on error -1.
+typedef struct {
+    uint32_t addr;    // hint (0 = kernel chooses)
+    uint32_t length;
+    uint32_t prot;    // PROT_*
+    uint32_t flags;   // MAP_*
+    uint32_t fd;      // unused for anonymous
+    uint32_t offset;  // unused for anonymous
+    uint32_t result;  // out: mapped address
+} SyscallMmap;
+
+// SYS_MUNMAP arg
+typedef struct {
+    uint32_t addr;
+    uint32_t length;
+} SyscallMunmap;
 
 // Pixel blit for SYS_FB_BLIT (arg1 = SyscallFbBlit*). pixels points to w*h
 // user pixels, row-major, each 0x00RRGGBB. x/y may be negative (clipped).

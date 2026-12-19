@@ -42,8 +42,8 @@ close/lseek/stat/fstat/getcwd/chdir/unlink/mkdir/rmdir/rename/truncate/
 dup/dup2/pipe/spawn/execve/execvp/waitpid/kill/ps/...), a tiny stdio
 (`stdio.h`: `printf` family to stdout, unbuffered `FILE*` via
 `fopen/fread/fwrite/fgets/fprintf/snprintf`), `string.h`, `stdlib.h`
-(including a heap `malloc` grown via `sbrk`/`SYS_BRK`; a minimal anonymous
-`mmap`/`munmap`/`mprotect` is also provided for port compatibility), `errno.h`
+(including a heap `malloc` grown via `sbrk`/`SYS_BRK`; anonymous
+`mmap`/`munmap`/`mprotect` via `SYS_MMAP`/`SYS_MUNMAP` for port compatibility), `errno.h`
 (`errno`, `strerror`, `perror`; `wrap_err` maps the kernel's
 negative errno into `errno` for the wrappers that use it; a few pure queries
 such as `getpid` always succeed), `time.h` (tick-based `time`/`clock`/

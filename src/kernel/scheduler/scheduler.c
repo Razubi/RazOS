@@ -34,6 +34,16 @@ typedef struct {
     int started;
 } TaskContext;
 
+#define MAX_VMAS 16
+
+typedef struct {
+    uint32_t base;
+    uint32_t length;  // page-aligned bytes
+    uint32_t prot;
+    uint32_t flags;
+    uint8_t  used;
+} VMA;
+
 typedef struct {
     int pid;
     int parentPid;
@@ -64,6 +74,9 @@ typedef struct {
     TaskContext ctx;
     uint8_t fpu[512] __attribute__((aligned(16))); // FPU/SSE state (fxsave/fxrstor)
     int fpuValid;
+    VMA vmas[MAX_VMAS];
+    uint32_t mmapNext;      // top-down allocator cursor (0 => USER_MMAP_TOP)
+    uint32_t userStackGrowPages; // extra stack pages mapped below original base
 } Task;
 
 static Task g_Tasks[MAX_TASKS];
@@ -87,12 +100,18 @@ static int g_NextPid = 1;
 #define USER_HEAP_MAX  0x44000000u
 
 // Fixed user stack VA region (per-process, mapped in each user page dir).
-// Placed above heap max with a guard page below the stack.
-#define USER_STACK_PAGES   4u
+// Placed above the heap max with a guard page below the stack. 128 KiB gives
+// room for game ports (Doom/SDL-style stacks) without eating heap VA space.
+#define USER_STACK_PAGES   32u
 #define USER_STACK_SIZE    (USER_STACK_PAGES * PAGE_SIZE)
-#define USER_STACK_TOP_VA  0x44010000u
+#define USER_STACK_TOP_VA  0x45000000u
 #define USER_STACK_BASE_VA (USER_STACK_TOP_VA - USER_STACK_SIZE)
 #define USER_STACK_GUARD_VA (USER_STACK_BASE_VA - PAGE_SIZE)
+#define USER_STACK_MAX_PAGES 256u  // max growable size (1 MiB)
+
+// Simple anonymous mmap region (per-process VA space, top-down).
+#define USER_MMAP_TOP   0x5F000000u
+#define USER_MMAP_BASE  0x50000000u
 
 static void scheduler_reset_fpu(Task* t)
 {
@@ -109,12 +128,37 @@ static void scheduler_reset_fpu(Task* t)
     t->fpuValid = 1;
 }
 
+static void scheduler_reset_vmas(Task* t)
+{
+    memset(t->vmas, 0, sizeof(t->vmas));
+    t->mmapNext = USER_MMAP_TOP;
+    t->userStackGrowPages = 0;
+}
+
+static void scheduler_release_vmas(Task* t)
+{
+    if (!t || t->pageDirectoryPhys == 0)
+    {
+        if (t) scheduler_reset_vmas(t);
+        return;
+    }
+    for (int i = 0; i < MAX_VMAS; i++)
+    {
+        if (!t->vmas[i].used)
+            continue;
+        paging_unmap_range_to(t->pageDirectoryPhys, t->vmas[i].base, t->vmas[i].length);
+        t->vmas[i].used = 0;
+    }
+    scheduler_reset_vmas(t);
+}
+
 static void scheduler_reset_signal_state(Task* t, int keepIgnored)
 {
     t->sigPending = 0;
     t->sigBlocked = 0;
     t->sigRestorer = 0;
     t->heapTop = 0;
+    scheduler_reset_vmas(t);
     for (int i = 0; i < 32; i++)
     {
         if (!(keepIgnored && t->sigHandlers[i] == 1))
@@ -360,6 +404,7 @@ int Scheduler_AddTask(TaskEntry entry, void* arg)
         task->userStackPhys = 0;
         task->userStackPages = 0;
     }
+    scheduler_reset_vmas(task);
     // Fresh per-process FD table (spawn overwrites it with the parent's).
     VFS_ResetProcessFds(slot);
 
@@ -377,6 +422,7 @@ int Scheduler_AddTask(TaskEntry entry, void* arg)
     task->userStackTop = 0;
     task->userStackPhys = 0;
     task->userStackPages = 0;
+    task->userStackGrowPages = 0;
     task->stackTop = kstack + STACK_SIZE;
     task->pageDirectoryPhys = 0; // kernel directory by default
     task->userEsp = 0;
@@ -1357,6 +1403,217 @@ uint32_t Scheduler_Brk(uint32_t newTop)
     return oldTop;
 }
 
+int Scheduler_IsStackGuardFault(uint32_t addr)
+{
+    if (g_CurrentTaskIndex < 0)
+        return 0;
+    Task* t = &g_Tasks[g_CurrentTaskIndex];
+    if (!t->isUser || t->userStackBase == 0)
+        return 0;
+    uint32_t guard = t->userStackBase - (t->userStackGrowPages * PAGE_SIZE) - PAGE_SIZE;
+    return (addr >= guard && addr < guard + PAGE_SIZE) ? 1 : 0;
+}
+
+int Scheduler_GrowUserStack(uint32_t faultAddr)
+{
+    if (g_CurrentTaskIndex < 0)
+        return -1;
+    Task* t = &g_Tasks[g_CurrentTaskIndex];
+    if (!t->isUser || t->userStackBase == 0 || t->pageDirectoryPhys == 0)
+        return -1;
+    uint32_t guard = t->userStackBase - (t->userStackGrowPages * PAGE_SIZE) - PAGE_SIZE;
+    if (faultAddr < guard || faultAddr >= guard + PAGE_SIZE)
+        return -1;
+    if ((t->userStackPages + t->userStackGrowPages) >= USER_STACK_MAX_PAGES)
+        return -1;
+    // Don't grow into the heap region.
+    if (guard <= USER_HEAP_MAX)
+        return -1;
+
+    uint32_t frame = pmm_alloc_frame();
+    if (frame == 0)
+        return -1;
+    memset((void*)frame, 0, PAGE_SIZE);
+    if (paging_map_range_to(t->pageDirectoryPhys, guard, frame, PAGE_SIZE,
+                            PAGE_PRESENT | PAGE_WRITABLE | PAGE_USER) != 0)
+    {
+        pmm_free_frame(frame);
+        return -1;
+    }
+
+    // Mapped the guard page as stack; the new guard is implicitly one page lower.
+    t->userStackGrowPages++;
+    return 0;
+}
+
+static int scheduler_va_range_free(Task* t, uint32_t base, uint32_t length)
+{
+    uint32_t end = base + length;
+    if (end < base) return 0;
+    // reject overlap with heap
+    uint32_t heapTop = t->heapTop ? t->heapTop : USER_HEAP_BASE;
+    if (!(end <= USER_HEAP_BASE || base >= heapTop))
+        return 0;
+    // reject overlap with stack region (including guard and grown pages)
+    if (t->userStackBase != 0)
+    {
+        uint32_t stackLow = t->userStackBase - (t->userStackGrowPages * PAGE_SIZE) - PAGE_SIZE;
+        uint32_t stackHigh = USER_STACK_TOP_VA;
+        if (!(end <= stackLow || base >= stackHigh))
+            return 0;
+    }
+    // reject overlap with existing VMAs
+    for (int i = 0; i < MAX_VMAS; i++)
+    {
+        if (!t->vmas[i].used) continue;
+        uint32_t vbase = t->vmas[i].base;
+        uint32_t vend = vbase + t->vmas[i].length;
+        if (!(end <= vbase || base >= vend))
+            return 0;
+    }
+    // reject identity-mapped kernel region
+    if (base < PAGING_IDENTITY_SIZE)
+        return 0;
+    return 1;
+}
+
+uint32_t Scheduler_Mmap(uint32_t addrHint, uint32_t length, uint32_t prot, uint32_t flags)
+{
+    (void)prot;
+    if (g_CurrentTaskIndex < 0)
+        return (uint32_t)-1;
+    Task* t = &g_Tasks[g_CurrentTaskIndex];
+    if (!t->isUser || t->pageDirectoryPhys == 0)
+        return (uint32_t)-1;
+    if (length == 0)
+        return (uint32_t)-1;
+    if (!(flags & 0x20 /*MAP_ANONYMOUS*/))
+        return (uint32_t)-1; // file-backed not supported
+
+    uint32_t alignedLen = (length + PAGE_SIZE - 1) & PAGE_MASK;
+    if (alignedLen == 0)
+        return (uint32_t)-1;
+
+    uint32_t base = 0;
+    if (addrHint != 0)
+    {
+        base = addrHint & PAGE_MASK;
+        if (base < USER_MMAP_BASE || base + alignedLen > USER_MMAP_TOP || base + alignedLen < base)
+            return (uint32_t)-1;
+        if (!scheduler_va_range_free(t, base, alignedLen))
+            return (uint32_t)-1;
+    }
+    else
+    {
+        if (t->mmapNext == 0) t->mmapNext = USER_MMAP_TOP;
+        uint32_t cursor = t->mmapNext;
+        int found = 0;
+        while (cursor >= USER_MMAP_BASE + alignedLen)
+        {
+            uint32_t cand = cursor - alignedLen;
+            cand &= PAGE_MASK;
+            if (cand < USER_MMAP_BASE) break;
+            if (scheduler_va_range_free(t, cand, alignedLen))
+            {
+                base = cand;
+                found = 1;
+                break;
+            }
+            if (cursor < PAGE_SIZE * 2) break;
+            cursor -= PAGE_SIZE;
+        }
+        if (!found)
+            return (uint32_t)-1;
+    }
+
+    // Find free VMA slot
+    int slot = -1;
+    for (int i = 0; i < MAX_VMAS; i++)
+    {
+        if (!t->vmas[i].used) { slot = i; break; }
+    }
+    if (slot < 0)
+        return (uint32_t)-1;
+
+    uint32_t pflags = PAGE_PRESENT | PAGE_USER;
+    if (prot == 0 || (prot & 0x2 /*PROT_WRITE*/))
+        pflags |= PAGE_WRITABLE;
+
+    for (uint32_t va = base; va < base + alignedLen; va += PAGE_SIZE)
+    {
+        uint32_t frame = pmm_alloc_frame();
+        if (frame == 0)
+        {
+            paging_unmap_range_to(t->pageDirectoryPhys, base, va - base);
+            return (uint32_t)-1;
+        }
+        memset((void*)frame, 0, PAGE_SIZE);
+        if (paging_map_range_to(t->pageDirectoryPhys, va, frame, PAGE_SIZE, pflags) != 0)
+        {
+            pmm_free_frame(frame);
+            paging_unmap_range_to(t->pageDirectoryPhys, base, va - base);
+            return (uint32_t)-1;
+        }
+    }
+
+    t->vmas[slot].base = base;
+    t->vmas[slot].length = alignedLen;
+    t->vmas[slot].prot = prot;
+    t->vmas[slot].flags = flags;
+    t->vmas[slot].used = 1;
+    if (addrHint == 0)
+        t->mmapNext = base; // next allocation below this one
+    return base;
+}
+
+int Scheduler_Munmap(uint32_t addr, uint32_t length)
+{
+    if (g_CurrentTaskIndex < 0)
+        return -1;
+    Task* t = &g_Tasks[g_CurrentTaskIndex];
+    if (!t->isUser || t->pageDirectoryPhys == 0)
+        return -1;
+    if (length == 0 || (addr & (PAGE_SIZE - 1)) != 0)
+        return -1;
+    uint32_t alignedLen = (length + PAGE_SIZE - 1) & PAGE_MASK;
+    uint32_t end = addr + alignedLen;
+
+    int found = 0;
+    for (int i = 0; i < MAX_VMAS; i++)
+    {
+        if (!t->vmas[i].used) continue;
+        uint32_t vbase = t->vmas[i].base;
+        uint32_t vend = vbase + t->vmas[i].length;
+        // Exact match or full coverage of a VMA: unmap whole VMA.
+        if (addr <= vbase && end >= vend)
+        {
+            paging_unmap_range_to(t->pageDirectoryPhys, vbase, t->vmas[i].length);
+            t->vmas[i].used = 0;
+            found = 1;
+        }
+        // Exact single-VMA match
+        else if (addr == vbase && alignedLen == t->vmas[i].length)
+        {
+            paging_unmap_range_to(t->pageDirectoryPhys, vbase, t->vmas[i].length);
+            t->vmas[i].used = 0;
+            found = 1;
+        }
+    }
+
+    // Allow unmapping anonymous ranges even without VMA record (best-effort)
+    // but only inside mmap region to avoid unmapping kernel/stack/heap by accident.
+    if (!found)
+    {
+        if (addr >= USER_MMAP_BASE && end <= USER_MMAP_TOP && end > addr)
+        {
+            paging_unmap_range_to(t->pageDirectoryPhys, addr, alignedLen);
+            return 0;
+        }
+        return -1;
+    }
+    return 0;
+}
+
 int Scheduler_ListProcs(SyscallProcInfo* out, int max)
 {
     if (!out || max <= 0) return 0;
@@ -1378,8 +1635,17 @@ int Scheduler_ListProcs(SyscallProcInfo* out, int max)
 
 static inline uint32_t scheduler_stack_phys(const Task* t, uint32_t va)
 {
-    // Stack is contiguous PMM frames mapped linearly at [userStackBase, userStackTop).
-    return t->userStackPhys + (va - t->userStackBase);
+    // Translate user VA -> physical using the task's page directory.
+    // Page tables are identity-mapped so we can walk them directly.
+    uint32_t pd = t->pageDirectoryPhys;
+    if (pd == 0) return va;
+    uint32_t* dir = (uint32_t*)pd;
+    uint32_t pde = dir[va >> 22];
+    if (!(pde & PAGE_PRESENT)) return 0;
+    uint32_t* table = (uint32_t*)(pde & PAGE_MASK);
+    uint32_t pte = table[(va >> 12) & 0x3FF];
+    if (!(pte & PAGE_PRESENT)) return 0;
+    return (pte & PAGE_MASK) | (va & 0xFFF);
 }
 
 static int scheduler_stack_write_u32(Task* t, uint32_t va, uint32_t val)
