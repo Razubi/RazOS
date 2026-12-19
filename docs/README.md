@@ -8,6 +8,7 @@ This folder documents the current RazOS implementation (source of truth: `src/`)
 - [Syscall API](api/syscalls.md) - `int 0x80` ABI and syscall reference
 - [Userland & shell](userland.md) - user programs, shell commands, runtime behavior
 - [Build & run](build-and-run.md) - build, image, QEMU/run notes
+- [Audits & implementation notes](audits/) - historical codebase audits, fix logs, GUI modernization notes (archival; may describe older tree states)
 
 ## Scope / status
 

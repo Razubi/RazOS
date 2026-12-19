@@ -35,6 +35,7 @@
 | `fat_truncate` orphan chain | ~1595 | On zero-fill failure, roll the chain back with `fat_truncate_chain(&fc, oldSize)`; removed dead `zero[]` buffer |
 | `fat_write` partial-write leak | ~1978 | On short write, release clusters pre-allocated beyond persisted bytes (keep ≥ old size) |
 | FAT read-only attribute | ~119, ~1693, ~1591 | Added `FAT_ATTR_READ_ONLY 0x01`; `fat_open_ex` refuses write/truncate/append on read-only files; `fat_truncate` refuses too |
+| FAT mirror sync rollback (M5) | ~230 | If any FAT mirror write or disk flush fails, rollback previously written copies to the pre-existing sector content |
 
 ## Batch 4 — libuser / permissions / docs
 
@@ -53,13 +54,12 @@
 ## Verification
 
 - Build after every batch: success.
-- `./scripts/smoke_test.sh`: **13 passed, 0 failed** (after batches 2, 3 and 4).
-- `python3 scripts/regress_a01.py all`: **24 passed, 0 failed** (wheel/drag/fb/usb/pty — full suite after all batches).
+- `./scripts/smoke_test.sh`: **13 passed, 0 failed** (after batches 2, 3, 4 and M5).
+- `python3 scripts/regress_a01.py all`: **24 passed, 0 failed** (wheel/drag/fb/usb/pty — full suite after all batches and M5).
 
 ## Not yet implemented (deferred)
 
 - Heap guard pages: the brk layout already leaves the page above the break unmapped (a natural guard) and `USER_HEAP_MAX (0x44000000) < USER_STACK_GUARD_VA (0x4400E000)`, so a dedicated guard would add little. Documented as an acceptable design choice.
-- FAT mirror rollback on partial sync (`fat_sync_fat_sector`) — requires saving old sector contents; higher risk than the leak fixes.
 - IRQ-driven ATA and `/dev` layer — larger driver modernization.
 - Networking — entire subsystem absent; needs NIC driver + sockets + TCP/IP.
 - Minimal VMA/mmap — large memory-model change.

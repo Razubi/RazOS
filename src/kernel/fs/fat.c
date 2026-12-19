@@ -234,14 +234,45 @@ static int fat_sync_fat_sector(uint32_t sectorInFat)
         sectorInFat >= g_FatDriver->FatCachePosition + g_FatCacheCount)
         return -1;
     uint32_t off = (sectorInFat - g_FatDriver->FatCachePosition) * FAT_SECTOR_SIZE;
+
+    // Read back existing sector contents from copy 0 (or whichever copy fails
+    // first) so we can roll back all previously written copies if a later copy
+    // write fails.
+    uint8_t oldSector[FAT_SECTOR_SIZE];
+    uint32_t primaryLba = g_FatDriver->FatStartLba + sectorInFat;
+    bool hasOld = fat_read_sectors(primaryLba, 1, oldSector);
+
     for (uint32_t copy = 0; copy < g_FatDriver->FatCount; copy++)
     {
         uint32_t lba = g_FatDriver->FatStartLba + copy * g_FatDriver->SectorPerFat + sectorInFat;
         if (!fat_write_sectors(lba, 1, g_FatDriver->FatCache + off))
+        {
+            // Roll back any previously written copies up to `copy - 1` to the old content
+            if (hasOld)
+            {
+                for (uint32_t r = 0; r < copy; r++)
+                {
+                    uint32_t rlba = g_FatDriver->FatStartLba + r * g_FatDriver->SectorPerFat + sectorInFat;
+                    fat_write_sectors(rlba, 1, oldSector);
+                }
+                ata_flush();
+            }
             return -1;
+        }
     }
     if (!ata_flush())
+    {
+        if (hasOld)
+        {
+            for (uint32_t r = 0; r < g_FatDriver->FatCount; r++)
+            {
+                uint32_t rlba = g_FatDriver->FatStartLba + r * g_FatDriver->SectorPerFat + sectorInFat;
+                fat_write_sectors(rlba, 1, oldSector);
+            }
+            ata_flush();
+        }
         return -1;
+    }
     return 0;
 }
 
