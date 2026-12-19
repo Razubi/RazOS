@@ -5,6 +5,7 @@
 #include <memory/pmm.h>
 #include <hal/hal.h>
 #include <arch/i686/irq.h>
+#include <arch/i686/fpu.h>
 #include <scheduler/scheduler.h>
 #include <userland/loader.h>
 #include <memory/heap.h>
@@ -54,6 +55,9 @@ void start(BootParams* bootParams)
     _init();
 
     HAL_Initialize();
+
+    // Enable x87 FPU/SSE so userland/game code can use floating point.
+    i686_FPU_Initialize();
 
     // GDT/IDT/ISR are up at this point, so the page-fault handler can be
     // registered and paging can be enabled before the first task runs.

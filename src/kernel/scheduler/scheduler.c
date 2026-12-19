@@ -2,6 +2,7 @@
 #include <arch/i686/gdt.h>
 #include <arch/i686/isr.h>
 #include <arch/i686/taskswitch.h>
+#include <arch/i686/fpu.h>
 #include <debug.h>
 #include <memory/paging.h>
 #include <memory/pmm.h>
@@ -61,6 +62,8 @@ typedef struct {
     uint32_t userStackPhys; // physical base of contiguous user-stack frames (identity-mapped)
     uint32_t userStackPages;
     TaskContext ctx;
+    uint8_t fpu[512] __attribute__((aligned(16))); // FPU/SSE state (fxsave/fxrstor)
+    int fpuValid;
 } Task;
 
 static Task g_Tasks[MAX_TASKS];
@@ -90,6 +93,21 @@ static int g_NextPid = 1;
 #define USER_STACK_TOP_VA  0x44010000u
 #define USER_STACK_BASE_VA (USER_STACK_TOP_VA - USER_STACK_SIZE)
 #define USER_STACK_GUARD_VA (USER_STACK_BASE_VA - PAGE_SIZE)
+
+static void scheduler_reset_fpu(Task* t)
+{
+    const uint8_t* init = (const uint8_t*)i686_FPU_InitialState();
+    if (init)
+    {
+        for (int i = 0; i < 512; i++)
+            t->fpu[i] = init[i];
+    }
+    else
+    {
+        memset(t->fpu, 0, sizeof(t->fpu));
+    }
+    t->fpuValid = 1;
+}
 
 static void scheduler_reset_signal_state(Task* t, int keepIgnored)
 {
@@ -134,6 +152,7 @@ void Scheduler_Initialize()
         g_Tasks[i].name[0] = 0;
         g_Tasks[i].cwd[0] = '/';
         g_Tasks[i].cwd[1] = 0;
+        g_Tasks[i].fpuValid = 0;
         scheduler_reset_signal_state(&g_Tasks[i], 0);
     }
 }
@@ -369,6 +388,7 @@ int Scheduler_AddTask(TaskEntry entry, void* arg)
     task->waitStatusPtr = 0;
     task->waitPidTarget = 0;
     task->ctx.started = 0;
+    scheduler_reset_fpu(task);
     scheduler_reset_signal_state(task, 0);
     scheduler_set_task_name(task, task->isUser ? "user" : "kernel");
 
@@ -442,6 +462,7 @@ void Scheduler_ReplaceCurrentExWithStack(TaskEntry entry, void* arg, uint32_t pa
         cur->userEsp = userEsp;
         memset(&cur->ctx, 0, sizeof(cur->ctx));
         cur->ctx.started = 0;
+        scheduler_reset_fpu(cur);
         // exec semantics: pending/blocked cleared, caught handlers reset to
         // default, ignored dispositions and heap reset for the new image.
         scheduler_reset_signal_state(cur, 1);
@@ -569,6 +590,8 @@ static void Scheduler_SaveContext(Task* task, Registers* regs)
     task->ctx.edi = regs->edi;
     task->ctx.ebp = regs->ebp;
     task->ctx.started = 1;
+    if (task->fpuValid)
+        i686_FPU_Save(task->fpu);
 }
 
 // Rewrite the stacked frame so the outgoing iret enters `task`.
@@ -601,6 +624,12 @@ static void Scheduler_LoadContext(Task* task, Registers* regs)
         regs->edi = task->ctx.edi;
         regs->ebp = task->ctx.ebp;
     }
+
+    // Restore FPU/SSE state for the incoming task (or a clean initial state).
+    if (task->fpuValid)
+        i686_FPU_Restore(task->fpu);
+    else
+        i686_FPU_Restore(i686_FPU_InitialState());
 
     regs->cs = i686_GDT_USER_CODE_SEGMENT;
     regs->ss = i686_GDT_USER_DATA_SEGMENT;
