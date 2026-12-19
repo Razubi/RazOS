@@ -290,10 +290,20 @@ if boot_ok:
     test('sequencing with ;', sequencing)
 
     def dev_nodes():
-        run_command('ls /dev', ['null', 'serial'], label='ls /dev')
+        run_command('ls /dev', ['null', 'serial', 'random'], label='ls /dev')
         run_command('echo DEVNULL > /dev/null', '$', label='write > /dev/null')
         run_command('cat /dev/null', '$', label='cat /dev/null')
+        run_command('echo DEVZERO > /dev/zero', '$', label='write > /dev/zero')
     test('/dev pseudo-devices', dev_nodes)
+
+    def tmp_proc():
+        run_command('echo TMPMARK > /tmp/f.txt', '$', label='write /tmp/f.txt')
+        run_command('cat /tmp/f.txt', ['TMPMARK'], label='cat /tmp/f.txt')
+        run_command('ls /tmp', 'f.txt', label='ls /tmp')
+        run_command('cat /proc/version', 'RazOS v0.1 i686', label='cat /proc/version')
+        run_command('cat /proc/meminfo', 'MemTotal:', label='cat /proc/meminfo')
+        run_command('cat /proc/ps', 'PID', label='cat /proc/ps')
+    test('tmpfs and procfs', tmp_proc)
 else:
     print('SKIP: interactive tests because boot failed')
 

@@ -5,6 +5,8 @@
 #include <arch/i686/serial.h>
 #include <fs/fat.h>
 #include <scheduler/scheduler.h>
+#include <memory/heap.h>
+#include <memory/pmm.h>
 #include <debug.h>
 #include <memory.h>
 
@@ -19,7 +21,9 @@ typedef enum
     VFS_KIND_EMPTY = 0,
     VFS_KIND_DEVICE = 1,
     VFS_KIND_FAT = 2,
-    VFS_KIND_PIPE = 3
+    VFS_KIND_PIPE = 3,
+    VFS_KIND_MEM = 4,   // tmpfs file under /tmp (in-memory)
+    VFS_KIND_PROC = 5   // procfs entry under /proc (generated, read-only)
 } VFS_Kind;
 
 typedef struct
@@ -56,11 +60,14 @@ typedef struct
 {
     int kind;            // VFS_Kind
     int access_mode;     // O_RDONLY / O_WRONLY / O_RDWR
-    int dev_id;          // for VFS_KIND_DEVICE: FD_*
+    int dev_id;          // for VFS_KIND_DEVICE: FD_* or VFS_DEV_*
     FAT_File* fat_file;  // for VFS_KIND_FAT
     int pipe_index;      // for VFS_KIND_PIPE: index into g_Pipes
     int pipe_write_end;  // for VFS_KIND_PIPE: 1 = write end, 0 = read end
     int terminal_side;   // VFS_TERM_SIDE_*; copied by dup2/InheritFds with entry
+    int mem_index;       // for VFS_KIND_MEM: index into g_MemFiles
+    uint32_t mem_pos;    // file offset for VFS_KIND_MEM / VFS_KIND_PROC
+    int proc_id;         // for VFS_KIND_PROC: VFS_PROC_*
 } VFS_FileDesc;
 
 // Per-process FD tables, indexed by scheduler slot. Spawn copies the parent's
@@ -76,8 +83,10 @@ static VFS_PipeObj g_Pipes[VFS_MAX_PIPES];
 // synthesize its entries, and mutations under /dev always fail.
 
 // Internal device ids outside the FD_* range, used only in the fd table.
-#define VFS_DEV_NULL 100  // reads return EOF, writes are discarded
-#define VFS_DEV_TTY  101  // reads from stdin, writes to stdout
+#define VFS_DEV_NULL   100  // reads return EOF, writes are discarded
+#define VFS_DEV_TTY    101  // reads from stdin, writes to stdout
+#define VFS_DEV_ZERO   102  // reads return zeros, writes are discarded
+#define VFS_DEV_RANDOM 103  // reads return pseudo-random bytes
 
 typedef struct
 {
@@ -87,6 +96,8 @@ typedef struct
 
 static const VFS_DevNode g_DevNodes[] = {
     { "null", VFS_DEV_NULL },
+    { "zero", VFS_DEV_ZERO },
+    { "random", VFS_DEV_RANDOM },
     { "tty", VFS_DEV_TTY },
     { "console", VFS_DEV_TTY },
     { "serial", VFS_FD_SERIAL },
@@ -131,6 +142,227 @@ static int vfs_dev_lookup(const char* path)
 static int vfs_is_dev_dir(const char* path)
 {
     return vfs_streq(path, "/dev");
+}
+
+static int vfs_has_slash(const char* s)
+{
+    while (*s)
+    {
+        if (*s == '/')
+            return 1;
+        s++;
+    }
+    return 0;
+}
+
+// --- tmpfs (/tmp) ---
+// Flat in-memory files directly under /tmp, backed by kernel heap buffers.
+// They persist until unlinked (or reboot).
+
+#define VFS_MEMFILES     16
+#define VFS_MEMFILE_MAX  (64 * 1024)
+#define VFS_MEM_NAME_MAX 64
+
+typedef struct
+{
+    int used;
+    char name[VFS_MEM_NAME_MAX];
+    uint8_t* data;
+    uint32_t size;
+    uint32_t cap;
+} VFS_MemFile;
+
+static VFS_MemFile g_MemFiles[VFS_MEMFILES];
+
+// --- procfs (/proc) ---
+// Read-only files generated on demand from kernel state.
+
+enum
+{
+    VFS_PROC_MEMINFO = 0,
+    VFS_PROC_UPTIME,
+    VFS_PROC_VERSION,
+    VFS_PROC_PS,
+    VFS_PROC_COUNT
+};
+
+static const char* g_ProcNames[VFS_PROC_COUNT] = {
+    "meminfo",
+    "uptime",
+    "version",
+    "ps",
+};
+
+// If `path` is `mount` itself or lies under it, return 1 and set `under` to the
+// remainder ("" for the mount point itself, else the part after the slash).
+static int vfs_mount_path(const char* path, const char* mount, const char** under)
+{
+    size_t n = 0;
+    while (mount[n])
+        n++;
+    for (size_t i = 0; i < n; i++)
+    {
+        if (path[i] != mount[i])
+            return 0;
+    }
+    if (path[n] == '\0')
+    {
+        *under = path + n;
+        return 1;
+    }
+    if (path[n] != '/')
+        return 0;
+    *under = path + n + 1;
+    return 1;
+}
+
+static int vfs_mem_find(const char* name)
+{
+    for (int i = 0; i < VFS_MEMFILES; i++)
+    {
+        if (g_MemFiles[i].used && vfs_streq(g_MemFiles[i].name, name))
+            return i;
+    }
+    return -1;
+}
+
+static int vfs_mem_create(const char* name)
+{
+    int idx = vfs_mem_find(name);
+    if (idx >= 0)
+        return idx;
+    for (int i = 0; i < VFS_MEMFILES; i++)
+    {
+        if (!g_MemFiles[i].used)
+        {
+            memset(&g_MemFiles[i], 0, sizeof(g_MemFiles[i]));
+            g_MemFiles[i].used = 1;
+            vfs_strcpy_bounded(g_MemFiles[i].name, name, VFS_MEM_NAME_MAX);
+            return i;
+        }
+    }
+    return -1;
+}
+
+static void vfs_mem_destroy(int idx)
+{
+    if (idx < 0 || idx >= VFS_MEMFILES)
+        return;
+    if (g_MemFiles[idx].data)
+        kfree(g_MemFiles[idx].data);
+    memset(&g_MemFiles[idx], 0, sizeof(g_MemFiles[idx]));
+}
+
+// Ensure `f` can hold `need` bytes, growing the heap buffer as needed.
+static int vfs_mem_reserve(VFS_MemFile* f, uint32_t need)
+{
+    if (need <= f->cap)
+        return 0;
+    if (need > VFS_MEMFILE_MAX)
+        return -1;
+    uint32_t cap = f->cap ? f->cap : 256;
+    while (cap < need)
+        cap *= 2;
+    if (cap > VFS_MEMFILE_MAX)
+        cap = VFS_MEMFILE_MAX;
+    uint8_t* data = (uint8_t*)kmalloc(cap);
+    if (data == 0)
+        return -1;
+    for (uint32_t i = 0; i < f->size; i++)
+        data[i] = f->data[i];
+    if (f->data)
+        kfree(f->data);
+    f->data = data;
+    f->cap = cap;
+    return 0;
+}
+
+// --- tiny string builder for generated procfs contents ---
+
+typedef struct
+{
+    char* buf;
+    size_t size;
+    size_t len;
+} VFS_StrBuilder;
+
+static void vfs_sb_put(VFS_StrBuilder* sb, const char* txt)
+{
+    while (*txt && sb->len + 1 < sb->size)
+        sb->buf[sb->len++] = *txt++;
+    sb->buf[sb->len] = '\0';
+}
+
+static void vfs_sb_u32(VFS_StrBuilder* sb, uint32_t v)
+{
+    char tmp[11];
+    int n = 0;
+    if (v == 0)
+        tmp[n++] = '0';
+    while (v > 0)
+    {
+        tmp[n++] = (char)('0' + v % 10);
+        v /= 10;
+    }
+    while (n > 0 && sb->len + 1 < sb->size)
+        sb->buf[sb->len++] = tmp[--n];
+    sb->buf[sb->len] = '\0';
+}
+
+// Render proc entry `id` into buf (NUL-terminated). Returns the length.
+static int vfs_proc_render(int id, char* buf, size_t size)
+{
+    VFS_StrBuilder sb = { buf, size, 0 };
+    buf[0] = '\0';
+    if (id == VFS_PROC_MEMINFO)
+    {
+        uint32_t hUsed = 0, hFree = 0, hLargest = 0;
+        heap_stats(&hUsed, &hFree, &hLargest);
+        vfs_sb_put(&sb, "MemTotal: ");
+        vfs_sb_u32(&sb, pmm_total_frames() * 4);
+        vfs_sb_put(&sb, " kB\nMemFree: ");
+        vfs_sb_u32(&sb, pmm_free_frames() * 4);
+        vfs_sb_put(&sb, " kB\nHeapUsed: ");
+        vfs_sb_u32(&sb, hUsed / 1024);
+        vfs_sb_put(&sb, " kB\nHeapFree: ");
+        vfs_sb_u32(&sb, hFree / 1024);
+        vfs_sb_put(&sb, " kB\nHeapLargest: ");
+        vfs_sb_u32(&sb, hLargest / 1024);
+        vfs_sb_put(&sb, " kB\n");
+    }
+    else if (id == VFS_PROC_UPTIME)
+    {
+        uint32_t ticks = Scheduler_GetTicks();
+        uint32_t centis = ticks % 100;
+        vfs_sb_u32(&sb, ticks / 100); // 100 Hz timer
+        vfs_sb_put(&sb, ".");
+        if (centis < 10)
+            vfs_sb_put(&sb, "0");
+        vfs_sb_u32(&sb, centis);
+        vfs_sb_put(&sb, " 0.00\n"); // second field: idle time, not tracked
+    }
+    else if (id == VFS_PROC_VERSION)
+    {
+        vfs_sb_put(&sb, "RazOS v0.1 i686\n");
+    }
+    else if (id == VFS_PROC_PS)
+    {
+        SyscallProcInfo procs[8];
+        int n = Scheduler_ListProcs(procs, 8);
+        vfs_sb_put(&sb, "  PID  PPID STATE NAME\n");
+        for (int i = 0; i < n; i++)
+        {
+            vfs_sb_u32(&sb, (uint32_t)procs[i].pid);
+            vfs_sb_put(&sb, " ");
+            vfs_sb_u32(&sb, (uint32_t)procs[i].ppid);
+            vfs_sb_put(&sb, " ");
+            vfs_sb_u32(&sb, procs[i].state);
+            vfs_sb_put(&sb, " ");
+            vfs_sb_put(&sb, procs[i].name);
+            vfs_sb_put(&sb, "\n");
+        }
+    }
+    return (int)sb.len;
 }
 
 static void vfs_init_table_locked(int slot)
@@ -594,7 +826,9 @@ int VFS_Write(fd_t file, uint8_t* data, size_t size)
         switch (e->dev_id)
         {
         case VFS_DEV_NULL:
-            return (int)size; // /dev/null: discard writes
+        case VFS_DEV_ZERO:
+        case VFS_DEV_RANDOM:
+            return (int)size; // discard writes
         case VFS_DEV_TTY:     // fall through: tty writes are console writes
         case VFS_FD_STDOUT:
         case VFS_FD_STDERR:
@@ -640,6 +874,28 @@ int VFS_Write(fd_t file, uint8_t* data, size_t size)
         return vfs_pipe_write(p, data, size);
     }
 
+    if (e->kind == VFS_KIND_MEM)
+    {
+        if (e->access_mode == O_RDONLY)
+            return -1;
+        VFS_MemFile* mf = &g_MemFiles[e->mem_index];
+        if (!mf->used)
+            return -1;
+        if (size > VFS_MEMFILE_MAX || e->mem_pos > VFS_MEMFILE_MAX - size)
+            return -1;
+        if (vfs_mem_reserve(mf, e->mem_pos + (uint32_t)size) != 0)
+            return -1;
+        for (size_t i = 0; i < size; i++)
+            mf->data[e->mem_pos + i] = data[i];
+        e->mem_pos += (uint32_t)size;
+        if (e->mem_pos > mf->size)
+            mf->size = e->mem_pos;
+        return (int)size;
+    }
+
+    if (e->kind == VFS_KIND_PROC)
+        return -1; // read-only
+
     // FAT
     if (e->access_mode == O_RDONLY)
         return -1;
@@ -661,6 +917,25 @@ int VFS_Read(fd_t file, uint8_t* data, size_t size)
         {
         case VFS_DEV_NULL:
             return 0; // /dev/null: EOF
+        case VFS_DEV_ZERO:
+            for (size_t i = 0; i < size; i++)
+                data[i] = 0;
+            return (int)size;
+        case VFS_DEV_RANDOM:
+        {
+            // xorshift32, seeded from the tick counter on first use.
+            static uint32_t seed = 0;
+            if (seed == 0)
+                seed = Scheduler_GetTicks() | 0x9E3779B9u;
+            for (size_t i = 0; i < size; i++)
+            {
+                seed ^= seed << 13;
+                seed ^= seed >> 17;
+                seed ^= seed << 5;
+                data[i] = (uint8_t)seed;
+            }
+            return (int)size;
+        }
         case VFS_DEV_TTY: // fall through: tty reads are stdin reads
         case VFS_FD_STDIN:
         {
@@ -702,6 +977,39 @@ int VFS_Read(fd_t file, uint8_t* data, size_t size)
         return vfs_pipe_read(p, data, size);
     }
 
+    if (e->kind == VFS_KIND_MEM)
+    {
+        if (e->access_mode == O_WRONLY)
+            return -1;
+        VFS_MemFile* mf = &g_MemFiles[e->mem_index];
+        if (!mf->used)
+            return -1;
+        if (e->mem_pos >= mf->size)
+            return 0;
+        uint32_t n = mf->size - e->mem_pos;
+        if (n > size)
+            n = (uint32_t)size;
+        for (uint32_t i = 0; i < n; i++)
+            data[i] = mf->data[e->mem_pos + i];
+        e->mem_pos += n;
+        return (int)n;
+    }
+
+    if (e->kind == VFS_KIND_PROC)
+    {
+        char buf[512];
+        int len = vfs_proc_render(e->proc_id, buf, sizeof(buf));
+        if (e->mem_pos >= (uint32_t)len)
+            return 0;
+        uint32_t n = (uint32_t)len - e->mem_pos;
+        if (n > size)
+            n = (uint32_t)size;
+        for (uint32_t i = 0; i < n; i++)
+            data[i] = buf[e->mem_pos + i];
+        e->mem_pos += n;
+        return (int)n;
+    }
+
     // FAT
     if (e->access_mode == O_WRONLY)
         return -1;
@@ -741,6 +1049,68 @@ fd_t VFS_Open(const char* path, int flags)
         dev->pipe_index = -1;
         dev->pipe_write_end = 0;
         log_debug(MODULE, "Opened %s as device fd %d", resolved, fd);
+        return fd;
+    }
+
+    // tmpfs: flat files directly under /tmp.
+    const char* under;
+    if (vfs_mount_path(resolved, "/tmp", &under))
+    {
+        if (*under == '\0' || vfs_has_slash(under))
+            return -1;
+        int idx = vfs_mem_find(under);
+        if (idx < 0)
+        {
+            if (!(flags & O_CREAT))
+                return -1;
+            idx = vfs_mem_create(under);
+            if (idx < 0)
+                return -1;
+        }
+        VFS_MemFile* mf = &g_MemFiles[idx];
+        if ((flags & O_TRUNC) && (flags & (O_WRONLY | O_RDWR)) && mf->size > 0)
+            mf->size = 0;
+        VFS_FileDesc* mem = vfs_table(slot) + fd;
+        mem->kind = VFS_KIND_MEM;
+        mem->access_mode = flags & (O_RDONLY | O_WRONLY | O_RDWR);
+        if (mem->access_mode == 0)
+            mem->access_mode = O_RDONLY;
+        mem->dev_id = -1;
+        mem->fat_file = 0;
+        mem->pipe_index = -1;
+        mem->pipe_write_end = 0;
+        mem->mem_index = idx;
+        mem->mem_pos = (flags & O_APPEND) ? mf->size : 0;
+        return fd;
+    }
+
+    // procfs: generated read-only files.
+    if (vfs_mount_path(resolved, "/proc", &under))
+    {
+        if (*under == '\0' || vfs_has_slash(under))
+            return -1;
+        int id = -1;
+        for (int i = 0; i < VFS_PROC_COUNT; i++)
+        {
+            if (vfs_streq(under, g_ProcNames[i]))
+            {
+                id = i;
+                break;
+            }
+        }
+        if (id < 0)
+            return -1;
+        if (flags & (O_WRONLY | O_RDWR | O_CREAT | O_TRUNC))
+            return -1; // read-only
+        VFS_FileDesc* proc = vfs_table(slot) + fd;
+        proc->kind = VFS_KIND_PROC;
+        proc->access_mode = O_RDONLY;
+        proc->dev_id = -1;
+        proc->fat_file = 0;
+        proc->pipe_index = -1;
+        proc->pipe_write_end = 0;
+        proc->proc_id = id;
+        proc->mem_pos = 0;
         return fd;
     }
 
@@ -1050,7 +1420,39 @@ int VFS_Lseek(fd_t file, int32_t offset, int whence)
 {
     int slot = vfs_current_slot();
     VFS_FileDesc* e = vfs_entry(slot, file);
-    if (e == 0 || e->kind != VFS_KIND_FAT)
+    if (e == 0)
+        return -1;
+    if (e->kind == VFS_KIND_MEM || e->kind == VFS_KIND_PROC)
+    {
+        int32_t end = 0;
+        uint32_t limit = VFS_MEMFILE_MAX;
+        if (e->kind == VFS_KIND_MEM)
+        {
+            if (!g_MemFiles[e->mem_index].used)
+                return -1;
+            end = (int32_t)g_MemFiles[e->mem_index].size;
+        }
+        else
+        {
+            char buf[512];
+            end = vfs_proc_render(e->proc_id, buf, sizeof(buf));
+            limit = (uint32_t)end; // proc contents are fixed-size
+        }
+        int32_t target;
+        if (whence == SEEK_SET)
+            target = offset;
+        else if (whence == SEEK_CUR)
+            target = (int32_t)e->mem_pos + offset;
+        else if (whence == SEEK_END)
+            target = end + offset;
+        else
+            return -1;
+        if (target < 0 || (uint32_t)target > limit)
+            return -1;
+        e->mem_pos = (uint32_t)target;
+        return target;
+    }
+    if (e->kind != VFS_KIND_FAT)
         return -1;
     return fat_seek(e->fat_file, offset, whence);
 }
@@ -1074,6 +1476,44 @@ int VFS_Stat(const char* path, SyscallStat* out)
         memset(out, 0, sizeof(*out));
         out->mode = 0020666u; // character device
         return 0;
+    }
+    const char* under;
+    if (vfs_mount_path(resolved, "/tmp", &under))
+    {
+        memset(out, 0, sizeof(*out));
+        if (*under == '\0')
+        {
+            out->isDir = 1;
+            out->mode = 0041777u;
+            return 0;
+        }
+        int idx = vfs_mem_find(under);
+        if (idx < 0)
+            return -1;
+        out->size = g_MemFiles[idx].size;
+        out->mode = 0100644u;
+        return 0;
+    }
+    if (vfs_mount_path(resolved, "/proc", &under))
+    {
+        memset(out, 0, sizeof(*out));
+        if (*under == '\0')
+        {
+            out->isDir = 1;
+            out->mode = 0040555u;
+            return 0;
+        }
+        for (int i = 0; i < VFS_PROC_COUNT; i++)
+        {
+            if (vfs_streq(under, g_ProcNames[i]))
+            {
+                char buf[512];
+                out->size = (unsigned int)vfs_proc_render(i, buf, sizeof(buf));
+                out->mode = 0100444u;
+                return 0;
+            }
+        }
+        return -1;
     }
     FAT_Stat st;
     if (fat_stat(resolved, &st) != 0)
@@ -1107,6 +1547,24 @@ int VFS_Fstat(fd_t file, SyscallStat* out)
         return 0;
     }
 
+    if (e->kind == VFS_KIND_MEM)
+    {
+        VFS_MemFile* mf = &g_MemFiles[e->mem_index];
+        out->isDir = 0;
+        out->size = mf->used ? mf->size : 0;
+        out->mode = 0100644u;
+        return 0;
+    }
+
+    if (e->kind == VFS_KIND_PROC)
+    {
+        char buf[512];
+        out->isDir = 0;
+        out->size = (unsigned int)vfs_proc_render(e->proc_id, buf, sizeof(buf));
+        out->mode = 0100444u;
+        return 0;
+    }
+
     out->isDir = 0;
     out->size = 0;
     out->mode = 0020666u; // character device, rw for all (approximation)
@@ -1128,7 +1586,8 @@ int VFS_Chdir(const char* path)
     char resolved[VFS_PATH_MAX];
     if (VFS_ResolvePath(path, resolved, sizeof(resolved)) != 0)
         return -1;
-    if (vfs_is_dev_dir(resolved))
+    if (vfs_is_dev_dir(resolved) || vfs_streq(resolved, "/tmp") ||
+        vfs_streq(resolved, "/proc"))
         return Scheduler_SetCwd(resolved);
     FAT_Stat st;
     if (fat_stat(resolved, &st) != 0 || !st.isDir)
@@ -1143,6 +1602,17 @@ int VFS_Unlink(const char* path)
     char resolved[VFS_PATH_MAX];
     if (VFS_ResolvePath(path, resolved, sizeof(resolved)) != 0)
         return -1;
+    const char* under;
+    if (vfs_mount_path(resolved, "/tmp", &under))
+    {
+        int idx = vfs_mem_find(under);
+        if (idx < 0)
+            return -1;
+        vfs_mem_destroy(idx);
+        return 0;
+    }
+    if (vfs_mount_path(resolved, "/proc", &under))
+        return -1;
     return fat_unlink(resolved);
 }
 
@@ -1153,6 +1623,10 @@ int VFS_Mkdir(const char* path)
     char resolved[VFS_PATH_MAX];
     if (VFS_ResolvePath(path, resolved, sizeof(resolved)) != 0)
         return -1;
+    const char* under;
+    if (vfs_mount_path(resolved, "/tmp", &under) ||
+        vfs_mount_path(resolved, "/proc", &under))
+        return -1;
     return fat_mkdir(resolved);
 }
 
@@ -1162,6 +1636,10 @@ int VFS_Rmdir(const char* path)
         return -1;
     char resolved[VFS_PATH_MAX];
     if (VFS_ResolvePath(path, resolved, sizeof(resolved)) != 0)
+        return -1;
+    const char* under;
+    if (vfs_mount_path(resolved, "/tmp", &under) ||
+        vfs_mount_path(resolved, "/proc", &under))
         return -1;
     return fat_rmdir(resolved);
 }
@@ -1176,6 +1654,12 @@ int VFS_Rename(const char* oldPath, const char* newPath)
         return -1;
     if (VFS_ResolvePath(newPath, newResolved, sizeof(newResolved)) != 0)
         return -1;
+    const char* under;
+    if (vfs_mount_path(oldResolved, "/tmp", &under) ||
+        vfs_mount_path(oldResolved, "/proc", &under) ||
+        vfs_mount_path(newResolved, "/tmp", &under) ||
+        vfs_mount_path(newResolved, "/proc", &under))
+        return -1;
     return fat_rename(oldResolved, newResolved);
 }
 
@@ -1185,6 +1669,25 @@ int VFS_Truncate(const char* path, uint32_t newSize)
         return -1;
     char resolved[VFS_PATH_MAX];
     if (VFS_ResolvePath(path, resolved, sizeof(resolved)) != 0)
+        return -1;
+    const char* under;
+    if (vfs_mount_path(resolved, "/tmp", &under))
+    {
+        int idx = vfs_mem_find(under);
+        if (idx < 0)
+            return -1;
+        VFS_MemFile* mf = &g_MemFiles[idx];
+        if (newSize > mf->size)
+        {
+            if (vfs_mem_reserve(mf, newSize) != 0)
+                return -1;
+            for (uint32_t i = mf->size; i < newSize; i++)
+                mf->data[i] = 0;
+        }
+        mf->size = newSize;
+        return 0;
+    }
+    if (vfs_mount_path(resolved, "/proc", &under))
         return -1;
     return fat_truncate(resolved, newSize);
 }
@@ -1203,6 +1706,37 @@ int VFS_Readdir(const char* path, uint32_t index, SyscallDirent* out)
         memset(out, 0, sizeof(*out));
         vfs_strcpy_bounded(out->name, g_DevNodes[index].name, sizeof(out->name));
         out->isDir = 0;
+        return 1;
+    }
+    const char* under;
+    if (vfs_mount_path(resolved, "/tmp", &under))
+    {
+        if (*under != '\0')
+            return -1;
+        int seen = 0;
+        for (int i = 0; i < VFS_MEMFILES; i++)
+        {
+            if (!g_MemFiles[i].used)
+                continue;
+            if ((uint32_t)seen == index)
+            {
+                memset(out, 0, sizeof(*out));
+                vfs_strcpy_bounded(out->name, g_MemFiles[i].name, sizeof(out->name));
+                out->size = g_MemFiles[i].size;
+                return 1;
+            }
+            seen++;
+        }
+        return 0;
+    }
+    if (vfs_mount_path(resolved, "/proc", &under))
+    {
+        if (*under != '\0')
+            return -1;
+        if (index >= VFS_PROC_COUNT)
+            return 0;
+        memset(out, 0, sizeof(*out));
+        vfs_strcpy_bounded(out->name, g_ProcNames[index], sizeof(out->name));
         return 1;
     }
     uint32_t size = 0;

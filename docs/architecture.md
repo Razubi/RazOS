@@ -95,6 +95,9 @@ Current limitation:
 - Minimal `/dev` namespace synthesized by the VFS: `/dev/null`, `/dev/tty`,
   `/dev/console`, `/dev/serial`, `/dev/debug` (open/stat/readdir; no on-disk
   directory, mutations under `/dev` fail).
+- In-memory filesystems synthesized by the VFS: `/tmp` (tmpfs - flat,
+  heap-backed files with read/write/truncate/unlink) and `/proc` (read-only
+  generated files: `meminfo`, `uptime`, `version`, `ps`).
 - Per-process CWD is supported (scheduler-backed).
 
 The codebase also contains in-progress VFS refactor work (pipes/per-process FD tables) in the working tree; treat VFS behavior as evolving.
