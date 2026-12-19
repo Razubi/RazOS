@@ -1,90 +1,106 @@
 # RazOS
 
-RazOS is a small 32-bit x86 (i686) hobby operating system written in C and assembly.
-It boots through a custom bootloader into a monolithic kernel; the kernel starts
-a ring-3 GUI program that hosts a shell in a terminal window (the GUI spawns
-`/bin/shell.elf` as a child over pipes).
+A small 32-bit x86 (i686) hobby operating system written in C and NASM assembly.
 
-## Current status
+RazOS boots from its own MBR/stage1/stage2 bootloader into a monolithic kernel,
+then drops into a ring-3 GUI that hosts an interactive shell in a terminal
+window. It is meant to be readable, hackable and fun to extend: a real
+preemptive multitasking kernel with a syscall ABI, a FAT filesystem, a POSIX-ish
+userland libc, and a TinyCC port that compiles C programs on the OS itself.
 
-- **Bootable image**: stage1/stage2 bootloader loads the kernel; at boot the GUI (embedded user program) starts and hosts the shell in its terminal window.
-- **Kernel**: GDT/IDT/ISR/IRQ, PIC, PIT timer, VGA text, serial, PS/2 keyboard, PMM, paging, kernel heap, scheduler, `int 0x80` syscalls.
-- **Process model (basic)**: ring-3 user tasks, per-process page directories, preemptive round-robin scheduling, `spawn/exec/waitpid/exit/kill/ps/sleep/yield`.
-- **Filesystem**: ATA PIO + FAT + VFS (read path stable; mutation APIs exist but are still being hardened).
-- **Userland**: ELF programs, minimal libc/syscall wrappers, interactive shell.
+## Highlights
 
-See [`docs/`](docs/README.md) for architecture and API documentation.
+- **Kernel**: GDT/IDT/ISR/IRQ, PIC, PIT, VGA text, serial, PS/2 keyboard and
+  mouse, physical and virtual memory managers, kernel heap, preemptive
+  round-robin scheduler, signals, pipes, per-process file descriptors and
+  `int 0x80` syscalls.
+- **Memory**: 64 MiB identity-mapped kernel, per-process page directories,
+  page-granular heap (`sbrk`), anonymous `mmap`/`munmap` with a small VMA table,
+  a guarded user stack that grows on demand, and per-task x87/SSE context.
+- **Storage**: ATA PIO driver, FAT12/16/32 filesystem, VFS with a `/dev`
+  namespace, a heap-backed `/tmp` and a generated read-only `/proc`.
+- **Userland**: ELF programs at `0x40000000`, `libuser` (stdio, string, math,
+  malloc, time, signals, mmap), an interactive shell with pipelines,
+  redirection and job control, a text editor, core utilities, and TinyCC.
+- **Graphics and input**: 80x25 text-cell GUI and a VBE linear framebuffer
+  (1024x768 or 1280x720, 32 bpp) that games can map directly.
+- **Sound**: PC speaker tones and a minimal AC'97 PCM output driver.
+- **Power**: ACPI shutdown and reboot.
 
 ## Quick start (Linux / WSL)
 
 ```bash
+# One-time: install host packages (scons, nasm, QEMU, mtools, ...).
+./scripts/install_deps.sh
+
+# One-time: build the i686-elf cross toolchain (into ../.toolchains).
+scons toolchain
+
+# Build the OS image.
 ./scripts/build_linux.sh
+
+# Boot it in QEMU.
+scons run
 ```
 
-This builds the OS (requires the cross toolchain; run `scons toolchain` first
-if it is missing), and produces:
+The default image is `build/i686_debug/image.img` (disk, FAT32, 250 MiB).
 
-- `build/i686_debug/image.img`
+On Windows the SCons build automatically delegates to WSL through
+`scripts/build_linux.sh`; see the docs for details.
 
-Run with QEMU:
-
-```bash
-qemu-system-i386 -m 32 -drive file=build/i686_debug/image.img,format=raw,if=ide
-```
-
-## Docker build (alternative)
+### Docker instead
 
 ```bash
 ./build-docker.sh
 ```
 
-The script builds a local container image with the dependencies and cross compiler, then builds RazOS.
+Builds a container with all dependencies and the cross compiler, then builds
+RazOS inside it. All arguments are forwarded to SCons
+(`./build-docker.sh imageType=floppy`).
 
-## Shell commands
+## Documentation
 
-Built-ins currently include:
+Start here:
 
-`help`, `clear`, `echo`, `ls`, `cat`, `mem`, `ps`, `kill`, `cd`, `pwd`, `mkdir`, `rm`, `touch`, `ticks`, `sleep`, `pid`, `uname`, `run`, `exit`, plus job control (`jobs`, `fg`, `wait`) and file system extras (`rmdir`, `mv`, `stat`, `env`, `export`, `unset`, `sh`)
+- [Documentation home](docs/README.md) - learning paths and the full index
+- [Getting started](docs/getting-started.md) - prerequisites, build, run, debug
+- [Ecosystem map](docs/ecosystem.md) - how the pieces of the project fit together
 
-Example session:
+Reference:
 
-```text
-$ help
-$ ls /bin
-$ cat /test.txt
-$ run /bin/hello.elf
-$ ps
-$ mem
-```
+- [Architecture](docs/architecture.md) - boot flow, kernel subsystems, memory and process model
+- [API overview](docs/api/README.md) - the userland programming model
+- [Syscall reference](docs/api/syscalls.md) - the `int 0x80` ABI and every syscall
+- [Userland and shell](docs/userland.md) - programs, shell language, runtime behavior
+- [Build and run reference](docs/build-and-run.md) - SCons options, targets and helper scripts
+
+Contributing:
+
+- [Contributing guide](docs/contributing.md) - workflow, code style, adding syscalls/drivers/programs
 
 ## Project layout
 
 ```text
 src/
   bootloader/      Stage 1/2 bootloader
-  kernel/          Kernel (arch, drivers, fs, memory, scheduler, syscall/VFS)
-  libs/            Shared libraries (core/syscall ABI)
-  userland/        Shell, user programs, libuser/crt0
-build_scripts/     SCons build/config helpers
-scripts/           Toolchain/deps/build/run scripts
-image/             Disk image layout / files copied into image
-docs/              Project documentation and API reference
-build/             Generated build outputs (not source of truth)
+  kernel/          Kernel: arch, drivers, fs, hal (VFS), memory, scheduler, syscalls
+  libs/            Shared libraries (syscall ABI header)
+  userland/        GUI, shell, libuser/crt0, programs, TinyCC port
+build_scripts/     SCons helpers and configuration
+scripts/           Dependency, toolchain, build, run, debug and test scripts
+image/             Files copied into the disk image
+docs/              Project, API, architecture and audit documentation
+build/             Generated outputs (not source of truth)
 ```
 
-## Documentation
+## Status
 
-- [Docs index](docs/README.md)
-- [Architecture](docs/architecture.md)
-- [Syscall API](docs/api/syscalls.md)
-- [Userland & shell](docs/userland.md)
-- [Build & run](docs/build-and-run.md)
-
-## Notes
-
-- The working tree may contain generated build artifacts in `build/`; source of truth is under `src/`, `scripts/`, `build_scripts/`, and `docs/`.
-- RazOS is experimental software and is under active development.
+RazOS is experimental and under active development. Things generally work, but
+interfaces can change, and some paths (filesystem mutation, the VFS refactor,
+fault-safe user copying) are still being hardened. See
+[docs/README.md](docs/README.md#status-and-known-limitations) for the current
+limitations.
 
 ## License
 
-See [LICENSE](LICENSE).
+Public domain (the Unlicense). See [LICENSE](LICENSE).

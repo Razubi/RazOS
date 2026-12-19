@@ -65,7 +65,7 @@ If FAT/disk init fails, the kernel still continues; userland and shell can run f
 
 ### Tasks
 - Task table with PID/PPID/name/state/quantum/sleep/exit status.
-- Dynamic per-task kernel and user stacks (16 KiB each).
+- Dynamic per-task kernel stacks (16 KiB) and guarded user stacks (128 KiB initial, grows on demand up to 1 MiB).
 - Ring-3 tasks enter via iret frame; context saved/restored from ISR stack frames.
 
 ### Scheduler
