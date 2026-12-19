@@ -351,6 +351,32 @@ int fb_info(SyscallFbInfo* out)
     return 0;
 }
 
+int fb_map_user(SyscallFbMap* out)
+{
+    if (out == NULL || !g_ModeSet || g_LfbPhys == 0)
+        return -1;
+
+    uint32_t virtStart = g_LfbPhys & PAGE_MASK;
+    uint32_t end = g_LfbPhys + (uint32_t)g_FbW * g_FbH * (FB_BPP / 8);
+    if (end < g_LfbPhys)
+        return -1;
+    uint32_t size = (end - virtStart + PAGE_SIZE - 1) & PAGE_MASK;
+    uint32_t flags = PAGE_PRESENT | PAGE_WRITABLE | PAGE_USER | PAGE_MMIO;
+
+    // Map into the calling task's current page directory as user-accessible.
+    // Identity-mapped (virt == phys) to match the kernel's own view.
+    if (paging_map_range(virtStart, virtStart, size, flags) != 0)
+        return -1;
+
+    out->addr = g_LfbPhys;
+    out->size = size;
+    out->width = (uint32_t)g_FbW;
+    out->height = (uint32_t)g_FbH;
+    out->pitch = (uint32_t)g_FbW * (FB_BPP / 8);
+    out->bpp = FB_BPP;
+    return 0;
+}
+
 void fb_put_pixel(int x, int y, uint32_t color)
 {
     if (!g_ModeSet || g_Fb == NULL)

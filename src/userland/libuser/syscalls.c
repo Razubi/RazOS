@@ -164,6 +164,13 @@ int fb_get_font(uint8_t* out)
     return wrap_err(syscall1(SYS_FB_GET_FONT, (int)(uintptr_t)out));
 }
 
+int fb_map(SyscallFbMap* out)
+{
+    if (!out)
+        return -1;
+    return wrap_err(syscall1(SYS_FB_MAP, (int)(uintptr_t)out));
+}
+
 int input_next(InputEvent* out)
 {
     if (!out)

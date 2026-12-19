@@ -54,6 +54,7 @@
 #define SYS_FB_GET_FONT 44
 #define SYS_SHUTDOWN    45
 #define SYS_REBOOT      46
+#define SYS_FB_MAP      47
 
 // Framebuffer modes for SYS_FB_ENABLE (arg1). FB_MODE_OFF restores the
 // text console.
@@ -129,6 +130,18 @@ typedef struct {
     int fb_active;
     int mode_set;
 } SyscallFbInfo;
+
+// Map the linear framebuffer into the calling process's address space
+// (user-accessible, identity-mapped). Returns the LFB virtual address and
+// geometry so games can render directly without per-frame SYS_FB_BLIT copies.
+typedef struct {
+    uint32_t addr;      // virtual address of linear framebuffer (identity-mapped)
+    uint32_t size;      // bytes mapped
+    uint32_t width;
+    uint32_t height;
+    uint32_t pitch;     // bytes per scanline
+    uint32_t bpp;
+} SyscallFbMap;
 
 // Pixel blit for SYS_FB_BLIT (arg1 = SyscallFbBlit*). pixels points to w*h
 // user pixels, row-major, each 0x00RRGGBB. x/y may be negative (clipped).

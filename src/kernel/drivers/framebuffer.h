@@ -37,6 +37,10 @@ int fb_enable(int mode);
 // would set; fb_active/mode_set reflect the current state.
 int fb_info(SyscallFbInfo* out);
 
+// Map the LFB into the current task's address space as user-accessible and
+// fill *out with its address/geometry. Requires an active framebuffer mode.
+int fb_map_user(SyscallFbMap* out);
+
 void fb_put_pixel(int x, int y, uint32_t color);
 void fb_fill_rect(int x, int y, int w, int h, uint32_t color);
 

@@ -1073,6 +1073,17 @@ void __attribute__((cdecl)) i686_Syscall_Handler(Registers* regs)
             break;
         }
 
+        case SYS_FB_MAP:
+        {
+            SyscallFbMap* out = (SyscallFbMap*)(uintptr_t)arg1;
+            if (out == NULL || !user_range_ok(out, sizeof(*out))) { regs->eax = (uint32_t)-1; break; }
+            SyscallFbMap m;
+            if (fb_map_user(&m) != 0) { regs->eax = (uint32_t)-1; break; }
+            if (copy_to_user(out, &m, sizeof(m)) != 0) { regs->eax = (uint32_t)-1; break; }
+            regs->eax = 0;
+            break;
+        }
+
         case SYS_SHUTDOWN:
             // Power off (ACPI S5, with hardware fallbacks). Never returns.
             acpi_shutdown();
