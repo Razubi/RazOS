@@ -8,6 +8,7 @@
 #include <memory/heap.h>
 #include <memory/pmm.h>
 #include <drivers/pcspeaker.h>
+#include <drivers/ac97.h>
 #include <debug.h>
 #include <memory.h>
 
@@ -89,6 +90,7 @@ static VFS_PipeObj g_Pipes[VFS_MAX_PIPES];
 #define VFS_DEV_ZERO   102  // reads return zeros, writes are discarded
 #define VFS_DEV_RANDOM 103  // reads return pseudo-random bytes
 #define VFS_DEV_PCSPK  104  // PC speaker: write 2x uint32_t {freq_hz, duration_ms}
+#define VFS_DEV_AUDIO  105  // PCM audio out (AC'97): raw s16le stereo 48kHz
 
 typedef struct
 {
@@ -105,6 +107,8 @@ static const VFS_DevNode g_DevNodes[] = {
     { "serial", VFS_FD_SERIAL },
     { "debug", VFS_FD_DEBUG },
     { "pcspk", VFS_DEV_PCSPK },
+    { "audio", VFS_DEV_AUDIO },
+    { "dsp", VFS_DEV_AUDIO },
 };
 
 #define VFS_DEV_COUNT (sizeof(g_DevNodes) / sizeof(g_DevNodes[0]))
@@ -853,6 +857,12 @@ int VFS_Write(fd_t file, uint8_t* data, size_t size)
                 pcspeaker_on(freq);
             return (int)size;
         }
+        case VFS_DEV_AUDIO:
+        {
+            // Raw PCM out (s16le stereo 48kHz). Blocks until played.
+            int r = ac97_play(data, (uint32_t)size);
+            return r < 0 ? -1 : r;
+        }
         case VFS_DEV_TTY:     // fall through: tty writes are console writes
         case VFS_FD_STDOUT:
         case VFS_FD_STDERR:
@@ -941,6 +951,7 @@ int VFS_Read(fd_t file, uint8_t* data, size_t size)
         {
         case VFS_DEV_NULL:
         case VFS_DEV_PCSPK:
+        case VFS_DEV_AUDIO:
             return 0; // EOF
         case VFS_DEV_ZERO:
             for (size_t i = 0; i < size; i++)

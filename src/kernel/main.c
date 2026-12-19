@@ -12,6 +12,7 @@
 #include <drivers/ata.h>
 #include <drivers/acpi.h>
 #include <drivers/pcspeaker.h>
+#include <drivers/ac97.h>
 #include <fs/fat.h>
 #include <syscall/syscall.h>
 #include <debug.h>
@@ -63,6 +64,9 @@ void start(BootParams* bootParams)
 
     // PC speaker (simple tone/beep for games).
     pcspeaker_init();
+
+    // AC'97 audio (PCM out). Best-effort; /dev/audio works when present.
+    ac97_initialize();
 
     // GDT/IDT/ISR are up at this point, so the page-fault handler can be
     // registered and paging can be enabled before the first task runs.
