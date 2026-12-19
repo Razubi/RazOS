@@ -25,6 +25,7 @@ libuser_sources = [
     env.File('libuser/signal.c').srcnode().path,
     env.File('libuser/math.c').srcnode().path,
     env.File('libuser/stdlib.c').srcnode().path,
+    env.File('libuser/mmap.c').srcnode().path,
 ]
 libuser_objects = env.Object([os.path.relpath(s, env.Dir('.').srcnode().path) for s in libuser_sources])
 libuser = env.StaticLibrary('libuser', libuser_objects)
