@@ -288,6 +288,12 @@ if boot_ok:
     def sequencing():
         run_command('echo SEQA; echo SEQB', ['SEQA', 'SEQB'], label='sequencing with ;')
     test('sequencing with ;', sequencing)
+
+    def dev_nodes():
+        run_command('ls /dev', ['null', 'serial'], label='ls /dev')
+        run_command('echo DEVNULL > /dev/null', '$', label='write > /dev/null')
+        run_command('cat /dev/null', '$', label='cat /dev/null')
+    test('/dev pseudo-devices', dev_nodes)
 else:
     print('SKIP: interactive tests because boot failed')
 

@@ -89,9 +89,12 @@ Current limitation:
 
 ## Filesystem / VFS
 
-- ATA PIO block driver (`drivers/ata.c`).
+- ATA PIO block driver (`drivers/ata.c`) - IRQ14 completion waits, PIO data transfers per sector.
 - FAT filesystem (`fs/fat.c`) + ELF loader (`fs/elf.c`).
 - VFS layer (`hal/vfs.c`) provides fd-based I/O and path operations.
+- Minimal `/dev` namespace synthesized by the VFS: `/dev/null`, `/dev/tty`,
+  `/dev/console`, `/dev/serial`, `/dev/debug` (open/stat/readdir; no on-disk
+  directory, mutations under `/dev` fail).
 - Per-process CWD is supported (scheduler-backed).
 
 The codebase also contains in-progress VFS refactor work (pipes/per-process FD tables) in the working tree; treat VFS behavior as evolving.

@@ -70,6 +70,69 @@ static VFS_FileDesc g_Tables[VFS_MAX_PROCS][VFS_MAX_FDS];
 static int g_TableInit[VFS_MAX_PROCS];
 static VFS_PipeObj g_Pipes[VFS_MAX_PIPES];
 
+// --- /dev pseudo-devices ---
+// Paths under /dev map onto the always-present device descriptors (or tiny
+// internal pseudo-devices). There is no on-disk /dev: VFS_Stat/VFS_Readdir
+// synthesize its entries, and mutations under /dev always fail.
+
+// Internal device ids outside the FD_* range, used only in the fd table.
+#define VFS_DEV_NULL 100  // reads return EOF, writes are discarded
+#define VFS_DEV_TTY  101  // reads from stdin, writes to stdout
+
+typedef struct
+{
+    const char* name;
+    int devId;
+} VFS_DevNode;
+
+static const VFS_DevNode g_DevNodes[] = {
+    { "null", VFS_DEV_NULL },
+    { "tty", VFS_DEV_TTY },
+    { "console", VFS_DEV_TTY },
+    { "serial", VFS_FD_SERIAL },
+    { "debug", VFS_FD_DEBUG },
+};
+
+#define VFS_DEV_COUNT (sizeof(g_DevNodes) / sizeof(g_DevNodes[0]))
+
+static int vfs_streq(const char* a, const char* b)
+{
+    while (*a && *a == *b)
+    {
+        a++;
+        b++;
+    }
+    return *a == *b;
+}
+
+// Copy at most outSize-1 bytes of `in`, always NUL-terminating.
+static void vfs_strcpy_bounded(char* out, const char* in, size_t outSize)
+{
+    size_t i = 0;
+    for (; in[i] && i + 1 < outSize; i++)
+        out[i] = in[i];
+    out[i] = '\0';
+}
+
+// Internal device id for an absolute /dev/<name> path, or -1.
+static int vfs_dev_lookup(const char* path)
+{
+    if (path[0] != '/' || path[1] != 'd' || path[2] != 'e' || path[3] != 'v' ||
+        path[4] != '/' || path[5] == '\0')
+        return -1;
+    for (uint32_t i = 0; i < VFS_DEV_COUNT; i++)
+    {
+        if (vfs_streq(path + 5, g_DevNodes[i].name))
+            return g_DevNodes[i].devId;
+    }
+    return -1;
+}
+
+static int vfs_is_dev_dir(const char* path)
+{
+    return vfs_streq(path, "/dev");
+}
+
 static void vfs_init_table_locked(int slot)
 {
     VFS_FileDesc* t = g_Tables[slot];
@@ -530,8 +593,9 @@ int VFS_Write(fd_t file, uint8_t* data, size_t size)
     {
         switch (e->dev_id)
         {
-        case VFS_FD_STDIN:
-            return 0;
+        case VFS_DEV_NULL:
+            return (int)size; // /dev/null: discard writes
+        case VFS_DEV_TTY:     // fall through: tty writes are console writes
         case VFS_FD_STDOUT:
         case VFS_FD_STDERR:
             for (size_t i = 0; i < size; i++)
@@ -543,6 +607,8 @@ int VFS_Write(fd_t file, uint8_t* data, size_t size)
             return (int)size;
         case VFS_FD_SERIAL:
             return (int)serial_write(data, size);
+        case VFS_FD_STDIN:
+            return 0;
         default:
             return -1;
         }
@@ -593,6 +659,9 @@ int VFS_Read(fd_t file, uint8_t* data, size_t size)
     {
         switch (e->dev_id)
         {
+        case VFS_DEV_NULL:
+            return 0; // /dev/null: EOF
+        case VFS_DEV_TTY: // fall through: tty reads are stdin reads
         case VFS_FD_STDIN:
         {
             if (size == 0)
@@ -656,6 +725,23 @@ fd_t VFS_Open(const char* path, int flags)
     {
         log_warn(MODULE, "Out of VFS file descriptors");
         return -1;
+    }
+
+    // /dev pseudo-devices: never touch the FAT volume.
+    int devId = vfs_dev_lookup(resolved);
+    if (devId >= 0)
+    {
+        VFS_FileDesc* dev = vfs_table(slot) + fd;
+        dev->kind = VFS_KIND_DEVICE;
+        dev->dev_id = devId;
+        dev->access_mode = flags & (O_RDONLY | O_WRONLY | O_RDWR);
+        if (dev->access_mode == 0)
+            dev->access_mode = O_RDONLY;
+        dev->fat_file = 0;
+        dev->pipe_index = -1;
+        dev->pipe_write_end = 0;
+        log_debug(MODULE, "Opened %s as device fd %d", resolved, fd);
+        return fd;
     }
 
     FAT_File* f = fat_open_ex(resolved, flags);
@@ -976,6 +1062,19 @@ int VFS_Stat(const char* path, SyscallStat* out)
     char resolved[VFS_PATH_MAX];
     if (VFS_ResolvePath(path, resolved, sizeof(resolved)) != 0)
         return -1;
+    if (vfs_is_dev_dir(resolved))
+    {
+        memset(out, 0, sizeof(*out));
+        out->isDir = 1;
+        out->mode = 0040755u;
+        return 0;
+    }
+    if (vfs_dev_lookup(resolved) >= 0)
+    {
+        memset(out, 0, sizeof(*out));
+        out->mode = 0020666u; // character device
+        return 0;
+    }
     FAT_Stat st;
     if (fat_stat(resolved, &st) != 0)
         return -1;
@@ -1029,6 +1128,8 @@ int VFS_Chdir(const char* path)
     char resolved[VFS_PATH_MAX];
     if (VFS_ResolvePath(path, resolved, sizeof(resolved)) != 0)
         return -1;
+    if (vfs_is_dev_dir(resolved))
+        return Scheduler_SetCwd(resolved);
     FAT_Stat st;
     if (fat_stat(resolved, &st) != 0 || !st.isDir)
         return -1;
@@ -1095,6 +1196,15 @@ int VFS_Readdir(const char* path, uint32_t index, SyscallDirent* out)
     char resolved[VFS_PATH_MAX];
     if (VFS_ResolvePath(path, resolved, sizeof(resolved)) != 0)
         return -1;
+    if (vfs_is_dev_dir(resolved))
+    {
+        if (index >= VFS_DEV_COUNT)
+            return 0;
+        memset(out, 0, sizeof(*out));
+        vfs_strcpy_bounded(out->name, g_DevNodes[index].name, sizeof(out->name));
+        out->isDir = 0;
+        return 1;
+    }
     uint32_t size = 0;
     int isDir = 0;
     int r = fat_readdir(resolved, index, out->name, sizeof(out->name), &size, &isDir);
