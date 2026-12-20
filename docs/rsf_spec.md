@@ -136,7 +136,8 @@ valid copy with the highest generation.
 | 128 | 4 | `FeatureRoCompat` | Unknown bits mount read-only |
 | 132 | 4 | `Checksum` | CRC32C of the block with this field zeroed |
 | 136 | 8 | `RootInode` | 1 |
-| 144 | 8 | `FastPathGeneration` | Must match `Generation` |
+| 144 | 4 | `FastPathVersion` | Bumped whenever the fast-path payload is rewritten |
+| 148 | 4 | `Reserved3` | |
 | 152 | 8 | `KernelLBA` | **In 512-byte sectors**, not blocks |
 | 160 | 4 | `KernelSectors` | |
 | 164 | 4 | `KernelChecksum` | CRC32C of the kernel image bytes |
@@ -147,7 +148,8 @@ valid copy with the highest generation.
 | 188 | 4 | `InitUserChecksum` | |
 | 192 | 4 | `InitUserEntry` | |
 | 196 | 4 | `InitUserLoadAddr` | |
-| 200 | ... | Reserved | Zero-filled; covered by the checksum |
+| 200 | 4 | `BitmapChecksum` | CRC32C of the bitmap bytes |
+| 204 | ... | Reserved | Zero-filled; covered by the checksum |
 
 The fast-path fields use **sectors** so the stage-2 bootloader does not need to
 understand the filesystem block size.
@@ -159,9 +161,8 @@ understand the filesystem block size.
   250 MiB volume at 4 KiB blocks; 8 MiB for 250 GiB).
 - Blocks `0..DataRegionStart-1` and the backup-superblock block are always
   marked used.
-- The bitmap has a CRC32C stored in a side location (first 4 bytes of the
-  bitmap region, or a dedicated field in the superblock). fsck rebuilds it from
-  the inode table if it is corrupt.
+- The bitmap's CRC32C is stored in the superblock (`BitmapChecksum`). fsck
+  rebuilds the bitmap from the inode table if it is corrupt.
 
 ### 4.4 Inode
 
@@ -544,6 +545,8 @@ Every item must be checked before any metadata is trusted:
 | Inode count | `InodeCount * 128` overflows or exceeds the inode region |
 | Feature flags | Unknown bit in `FeatureIncompat` (mount read-only or fail) |
 | Root inode | Out of range, wrong type, invalid checksum |
+| Bitmap checksum | Mismatch -> mount read-only and require fsck |
+| Data region | `DataRegionStart` inconsistent with the metadata layout |
 | Fast path (bootloader) | `LBA + Sectors` overflows or exceeds the volume; CRC mismatch -> fallback |
 
 ### 9.3 Inode and extent validation (every access)
@@ -751,6 +754,169 @@ Each milestone is committed separately with its tests.
 6. Do we keep the FAT fallback forever, or remove it after M4?
 7. Should `mkfs_rsf` accept a kernel + init ELF directly (fast-path placement)
    or scan the image afterwards?
+
+---
+
+## 16. Efficiency & Optimization Plan
+
+This section turns the performance goals into an ordered plan: where time goes
+today, which fixes and optimizations to apply, in what order, and how each one
+is accepted or rejected with measurements.
+
+### 16.1 Baseline: where time goes today (FAT-based RazOS)
+
+| Path | Cost today | Root cause |
+|---|---|---|
+| Kernel load at boot | High and variable | Stage 2 walks FAT directories + cluster chain, many small PIO reads |
+| Program load (`/bin/*.elf`) | High | Same chain walk, sector-at-a-time PIO; interrupts on but no batching |
+| Sequential read | Moderate | One cluster per request, no readahead, no cache |
+| Directory lookup | O(n) per component | Linear FAT directory scan, repeated per path component |
+| Metadata ops (create/stat/rm) | High | FAT read-modify-write, mirrored copies, per-sector I/O |
+| File write | High | Read-modify-write of sectors, mirror sync, no batching |
+| Everything | Repeated disk I/O | No inode/dir/data cache at the FS layer |
+
+The plan below attacks these in order of measured impact, not in order of
+implementation convenience.
+
+### 16.2 Design fixes (correctness that also buys efficiency)
+
+Applied while expanding this spec:
+
+- **Inode is exactly 128 bytes** (the first draft was 132) - address math and
+  cache density depend on it.
+- **Fast-path fields are in sectors**, not blocks - stage 2 stays independent of
+  `BlockSize`.
+- **Fast path is versioned (`FastPathVersion`), not tied to superblock
+  `Generation`** - mount increments the generation, so a match requirement
+  would have invalidated the fast path on every boot.
+- **Backup superblock lives in the last block**, not next to the primary.
+- **Bitmap checksum has an explicit home** (`BitmapChecksum` in the superblock).
+- **Feature flags (compat/incompat/ro-compat)** so the format can evolve.
+- **Directory index is a hint**, never a source of truth.
+
+Still open - tracked in section 15 (Open Questions): default block size, data
+checksums, orphan policy and allocation groups.
+
+### 16.3 Optimization catalog
+
+Expected effects are hypotheses to measure (section 16.7). Effort is S/M/L.
+
+| ID | Optimization | Layer | Expected effect | Effort | Risk | Milestone |
+|---|---|---|---|---|---|---|
+| F1 | Contiguous kernel + fast-path read | boot | Boot 2-5x faster; one seek | M | Low | M1 |
+| F2 | Extent allocation, append-in-place | FS | Sequential write near raw disk | M | Medium | M2 |
+| F3 | Extent readahead | FS | 2-4x sequential read | S | Low | M3 |
+| F4 | Inode cache (LRU) | FS | 5-10x metadata ops | S | Low | M3 |
+| F5 | Directory hash index (hint) | FS | O(1)-ish lookup for large dirs | M | Low | M3 |
+| F6 | Bitmap word scan (`ctz`) + roving pointer | FS | Allocation O(1) amortized | S | Low | M1 |
+| F7 | Inline small files | FS | Fewer blocks/IO for configs | S | Low | M1 |
+| F8 | Batched bitmap commit + ordered flush | FS | Fewer write barriers | M | Medium | M2 |
+| F9 | Avoid double copies (validated direct copy) | FS | 10-30% CPU on I/O | M | Medium | M3 |
+| F10 | Preload hot binaries via fast path | boot | Faster first shell start | S | Low | M3 |
+| F11 | 4 KiB blocks on disk | FS | Half the metadata ops vs 512 | S | Low | M1 |
+| F12 | Multi-block ATA reads | driver | Fewer commands, higher throughput | S | Low | M1 |
+| F13 | IRQ-driven ATA completion | driver | No busy-wait CPU burn | M | Medium | M2 |
+| F14 | ATA bus-master DMA | driver | Several x throughput, less CPU | L | High | M4 |
+| F15 | Page cache under the VFS | kernel | Removes repeated disk reads | L | High | post-M4 |
+| F16 | Write-back inode/dir cache | FS | Fewer synchronous writes | M | Medium | M3 |
+| F17 | Sparse holes | FS | Space only | S | Low | M2 |
+| F18 | Shared CRC32C table, single pass | FS/boot | Negligible (keeps boot path cheap) | S | Low | M1 |
+
+Rule: never trade a correctness check for speed (section 9). F1, F6, F7, F11,
+F12, F18 are the cheap wins; F2, F3, F4, F5 are the structural wins; F14, F15 are
+separate storage-stack projects.
+
+### 16.4 Boot-path plan and budget
+
+Instrument first: read the TSC (`rdtsc`) at stage-2 entry, after the kernel read,
+after CRC verification and at kernel entry; print the deltas through the debug
+console. Keep a FAT baseline measurement from the same image.
+
+| Step | Work | Target |
+|---|---|---|
+| Stage 1 -> stage 2 | Unchanged | No regression |
+| Superblock read | 1 sector + CRC32C | < 1 ms |
+| Kernel read | One multi-sector ATA command, contiguous | Dominated by PIO speed |
+| CRC verify | Table CRC32C over the image | < 1 ms for 256 KiB |
+| Entry validation | Bounds-check entry point | Negligible |
+| Total stage 2 | | **>= 2x faster than FAT baseline** |
+
+Actions: keep the kernel at the start of the data region; batch the ATA read;
+fall back to FAT if any check fails during migration; move to DMA (F14) when
+the driver supports it, which also shortens this path.
+
+### 16.5 Runtime I/O plan
+
+1. Batch block reads into extents (F2/F3/F12).
+2. Add the inode/directory caches (F4, F5, F16) so path resolution and
+   `stat` do not touch the disk repeatedly.
+3. Reduce copies (F9): read into the destination when the range was validated,
+   otherwise use the bounce buffer.
+4. Move ATA to IRQ completion (F13), then DMA (F14).
+5. Only then consider a page cache (F15) that also enables file-backed `mmap`.
+
+### 16.6 Metadata plan
+
+- Allocation: roving pointer + longest-run search (F6).
+- Small files: inline (F7).
+- Directories: linear until ~32 entries, then the index hint (F5).
+- Commits: batch bitmap updates, flush in the order from section 7.2 (F8).
+- Counters: keep free counts in memory; write them at unmount (fsck recomputes).
+
+### 16.7 Measurement and regression gates
+
+Perf counters to add to the RSF core (compiled out in release or behind a flag):
+
+- Blocks read/written, extents walked, cache hits/misses, directory entries
+  scanned, allocation scan length, fsck repair counts.
+- Timing: `rdtsc` around mount, lookup, read, write; export totals via a
+  debug command or `/proc/rsfstat`.
+
+Benchmark harness: run the same workload on FAT and RSF images in QEMU, repeat
+3-5 times, report median. Gate: a change is rejected if it regresses any
+section 8.5 metric by more than 5% or fails fsck.
+
+### 16.8 Phased execution
+
+| Phase | Work | Exit criteria |
+|---|---|---|
+| 0 (now) | Baseline measurements, mkfs + host parser, fuzz harness | Baseline numbers recorded; parser fuzzes clean |
+| 1 (M1) | Read-only mount, fast path (F1, F6, F7, F11, F12, F18) | Boots from RSF; >= 2x faster kernel load; smoke passes |
+| 2 (M2) | Writes, fsck, ordering (F2, F8, F13, F17) | Crash injection clean; no data loss |
+| 3 (M3) | Caches, index, readahead, copy reduction (F3, F4, F5, F9, F10, F16) | Section 8.5 targets met or explained |
+| 4 (M4+) | DMA, page cache, default FS (F14, F15) | RSF is the default; FAT removed |
+
+Each phase is committed separately with its benchmark results.
+
+### 16.9 Beyond the filesystem
+
+Storage is only part of system efficiency. Related items already in the RazOS
+roadmap:
+
+- Direct framebuffer mapping for games (`SYS_FB_MAP`) - done.
+- FPU/SSE context save - done.
+- User pointer validation before kernel access - done.
+- Next: APIC/high-resolution timers, a priority scheduler, DMA I/O, a page
+  cache, and networking. Those live outside this spec.
+
+### 16.10 Risk register
+
+| Risk | Mitigation |
+|---|---|
+| Spec grows faster than code | Milestones with acceptance criteria; no feature without a benchmark |
+| Fast path silently stale after kernel rebuild | `mkfs_rsf` rewrites fast-path fields + checksums atomically; boot CRC catches stale images |
+| Checksums cost more than expected | Measure; data checksums stay opt-in |
+| fsck loses data on ambiguous cases | Never free blocks referenced by an inode; reconnect unreachable inodes instead of deleting |
+| DMA adds complexity/bugs | Keep PIO as a fallback; verify with the same benchmark suite |
+| Bitmap memory on huge volumes | Note allocation groups as a future extension |
+
+### 16.11 Priority summary
+
+1. **F1 fast-path boot** - the largest, most distinctive win.
+2. **F2/F3 extent layout + readahead** - sequential throughput.
+3. **F4/F5 metadata caches + directory index** - interactive responsiveness.
+4. **F12/F13/F14 batched, IRQ, DMA disk I/O** - the storage-stack ceiling.
+5. **F15 page cache** - unlocks file-backed `mmap` and larger programs.
 
 ---
 
